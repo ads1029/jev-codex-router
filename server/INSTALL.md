@@ -53,20 +53,14 @@ chmod 600 ~/.jev.env
 - `jev-router.off`：跳过 Jev，仍遵守 Sol main 与安全回退；它不是外部 fallback。
 - SSE 会保留 Responses 事件并统一终止 response ID；非流式调用由最终 SSE 组装为 JSON。
 
-## 升级 Codex Router 后
+## 升级 Codex 或 Codex Router 后
 
 ```sh
-cd ~/.local/share/codex-router
-~/Code/jev-router-with-codex/integration/apply-codex-router-patch.sh "$PWD"
-./bin/model-router codex providers generic list --json
-./bin/refresh-catalog
-./bin/control picker set jev/auto show
-./bin/control router-default set jev/auto
-./bin/control service restart
-./bin/model-router codex doctor
+cd ~/Code/jev-router-with-codex
+./integration/post-upgrade-check.sh
 ```
 
-确认 generic provider `jev` 指向 `http://127.0.0.1:4321/v1`，catalog 包含 `jev/auto`，且 status 显示 `model` 和 `router_default_model` 都是 `jev/auto`。
+只有退出码为 `0` 且结果为完整 `RESULT=PASS` 才算升级验收成功。通过/失败边界、退出码和不消耗额度的 partial 模式见 [`UPGRADE_CHECK.md`](../UPGRADE_CHECK.md)。
 
 ## 已知验收边界
 

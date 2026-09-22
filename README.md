@@ -88,6 +88,14 @@ Codex -> Codex Router :4202 -> jev/auto -> Jev proxy :4321
 
 默认监听 `127.0.0.1:4321`；用 `JEV_ROUTER_PORT` 覆盖。Codex Router 默认是 `127.0.0.1:4202`；用 `CODEX_ROUTER_PORT` 覆盖。完成后需要完全退出并重新打开 Codex，使 Desktop 载入新配置。
 
+Codex Desktop 或 Codex Router 更新后，运行统一修复与验收命令：
+
+```sh
+./integration/post-upgrade-check.sh
+```
+
+严格成功/失败边界和退出码见 [`UPGRADE_CHECK.md`](UPGRADE_CHECK.md)。
+
 ## 测试
 
 ```sh

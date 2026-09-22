@@ -51,8 +51,7 @@ pkill -f "jev_server.py" 2>/dev/null || true
 sleep 1
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 sleep 1.5
-if curl -s -m 5 "http://127.0.0.1:${JEV_ROUTER_PORT:-4321}/health"; then
-  echo ""
-  echo "— Jev Router service OK ($LABEL)"
-fi
+curl -fsS -m 5 "http://127.0.0.1:${JEV_ROUTER_PORT:-4321}/health"
+echo ""
+echo "— Jev Router service OK ($LABEL)"
 echo "Uninstall: launchctl bootout gui/\$(id -u)/$LABEL"
