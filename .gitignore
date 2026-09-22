@@ -3,6 +3,7 @@ shadow-log.jsonl
 *.jsonl
 *.log
 *.bak
+.verification/
 
 # Python
 __pycache__/

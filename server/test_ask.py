@@ -125,16 +125,26 @@ class AskEndpointTests(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=10) as response:
             return response.status, json.loads(response.read().decode())
 
-    def failed_post(self, body):
+    def failed_post(self, body, path="/ask"):
         """POST expecting an error; returns (status, payload) with the body closed."""
         try:
-            self.post(body)
+            self.post(body, path=path)
         except urllib.error.HTTPError as error:
             try:
                 return error.code, json.loads(error.read())
             finally:
                 error.close()
         self.fail("expected an HTTP error")
+
+    def raw_post(self, path, body):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, response.headers.get_content_type(), response.read().decode()
 
     def test_forwards_the_callers_questions_and_returns_the_answers(self):
         body = {
@@ -227,6 +237,37 @@ class AskEndpointTests(unittest.TestCase):
             connection.close()
         self.assertIn(b" 413 ", head)
         self.assertIn(b"too large", body)
+
+    def test_dashboard_lists_the_gold_corpus(self):
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{self.port}/test-suite/api/cases", timeout=10) as response:
+            payload = json.loads(response.read())
+        self.assertEqual(response.status, 200)
+        self.assertEqual(payload["policy_version"], jev_server.POLICY_VERSION)
+        self.assertTrue(any(case["id"] == "M-L1" for case in payload["cases"]))
+
+    def test_dashboard_streams_one_real_policy_decision_shape(self):
+        answer = {"answers": {"main_effort": {"choice": "low", "confidence": 0.9}}}
+        with mock.patch.object(jev_server, "load_key", return_value="fixture"), \
+             mock.patch.object(jev_server, "call_jev_routed", return_value=answer) as judge:
+            status, content_type, raw = self.raw_post(
+                "/test-suite/api/run", {"repeats": 1, "ids": ["M-L1"]})
+        events = [json.loads(line) for line in raw.splitlines()]
+        self.assertEqual(status, 200)
+        self.assertEqual(content_type, "application/x-ndjson")
+        self.assertEqual([event["type"] for event in events], ["start", "result", "complete"])
+        self.assertTrue(events[1]["pass"])
+        self.assertEqual(events[1]["observed"], {"model": jev_server.SOL, "effort": "low"})
+        self.assertEqual(judge.call_args.args[2], jev_server.MAIN_QUESTIONS)
+
+    def test_dashboard_rejects_unknown_ids_before_spending_credits(self):
+        with mock.patch.object(jev_server, "load_key", return_value="fixture"), \
+             mock.patch.object(jev_server, "call_jev_routed") as judge:
+            status, payload = self.failed_post(
+                {"repeats": 1, "ids": ["missing"]}, path="/test-suite/api/run")
+        self.assertEqual(status, 400)
+        self.assertIn("unknown test ids", payload["error"]["message"])
+        judge.assert_not_called()
 
 
 if __name__ == "__main__":

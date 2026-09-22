@@ -1,85 +1,62 @@
-# Operations runbook
+# 运维手册
 
-`jev_server.py` listens on `127.0.0.1:4319` and receives Responses requests for
-the `jev/auto` model. For each turn it asks Jev for a route
-(tier + thinking depth), applies the routing policy, and relays the request to
-the Codex Router's local caller edge, which serves native GPT models from the
-shared ChatGPT session.
+`jev_server.py` 默认监听 `127.0.0.1:4321`，接收 Codex Router 为 `jev/auto` 转来的 Responses 请求。它只做路由和原生请求转发，不创建 Sub-Agent。
 
-## Lifecycle
+## 常用命令
 
-| Action | Command |
+| 操作 | 命令 |
 |---|---|
-| Decision log | `tail -f ~/.codex/codex-router/jev-router-live.jsonl` |
-| Kill switch (no Jev → frontier) | `touch ~/.codex/codex-router/jev-router.off` / `rm` to re-enable |
-| Install the launchd service | `bash server/install-service.sh` (in your own Terminal) |
-| Service status | `launchctl print gui/$(id -u)/com.thibaultsaintjean.jev-router` |
-| Service restart | `launchctl kickstart -k gui/$(id -u)/com.thibaultsaintjean.jev-router` |
-| Watchdog (no launchd) | `server/watchdog.sh`, e.g. cron every 5 min |
-| Hide the model | `./bin/control picker set jev/auto hide` (router checkout) |
-| Disable the provider | `./bin/codex-router providers generic disable jev` |
-| Revoke native sharing | `./bin/codex-router chatgpt-session disable` |
+| 健康检查 | `curl -s http://127.0.0.1:4321/health` |
+| 决策日志 | `tail -f ~/.codex/codex-router/jev-router-live.jsonl` |
+| 路由状态库 | `~/.codex/codex-router/jev-router-state.sqlite3` |
+| 安装/重装服务 | `bash server/install-service.sh` |
+| 服务状态 | `launchctl print gui/$(id -u)/com.minjiehuang.jev-router` |
+| 重启服务 | `launchctl kickstart -k gui/$(id -u)/com.minjiehuang.jev-router` |
+| 路由器诊断 | `~/.local/share/codex-router/bin/model-router codex doctor` |
+| 路由器状态 | `~/.local/share/codex-router/bin/model-router codex status` |
 
-## After a Codex Router update
+可视化策略测试面板位于 `http://127.0.0.1:4321/test-suite`。它会消耗少量 TypeSafe 分类额度，但不会执行语料中的任务，也不会把 TypeSafe key 暴露给前端。
 
-Provider and model state live outside the router checkout, so updates should not
-touch them. Verify anyway:
+`JEV_ROUTER_PORT` 可覆盖 4321，`CODEX_ROUTER_PORT` 可覆盖 Codex Router 的 4202。launchd plist 位于 `~/Library/LaunchAgents/com.minjiehuang.jev-router.plist`。
 
-1. `./bin/codex-router providers generic list` → should show `SHOW jev`.
-2. `cat ~/.codex/codex-router/model-picker.json` → `jev/auto` under `visible`.
-3. `curl -s http://127.0.0.1:4319/health` → `{"ok": true...}`.
-4. If needed: `./bin/codex-router refresh-catalog`, then restart Codex.
+## 密钥
 
-## Troubleshooting
+TypeSafe key 只从 `~/.jev.env` 读取，并且文件权限必须正好为 `0600`。权限不符、缺少 key、超时、402 或无效输出都不会改变已有锁定路由：Main thread 沿用前一 effort，新任务/Sub-Agent 使用 `Sol medium`。
 
-- **`invalid_responses_response` in router logs / “unavailable right now” in
-  Codex**: the API forwarder parsed our reply as JSON instead of SSE. The server
-  forces `Content-Type: text/event-stream` on streamed replies for exactly this
-  reason; make sure you run the current `jev_server.py`.
-- **401 / route refused by the edge**: the shared ChatGPT session expired —
-  re-run `./bin/codex-router chatgpt-session enable`.
-- **Every turn routes to astra**: check the decision log (`gate` field) — the
-  kill switch may be on, or the TypeSafe key is unreadable (look for
-  `jev_error` / `no_key_or_task` gates).
-- **Model missing from the picker**: re-run `refresh-catalog` and
-  `picker set jev/auto show`, then fully restart Codex.
+```sh
+chmod 600 ~/.jev.env
+```
 
-### Model visible but rejected by ChatGPT
+## 状态与恢复
 
-`The 'jev/auto' model is not supported when using Codex with a ChatGPT account`
-can mean the model is selected while the OpenAI provider still points directly
-at OpenAI. Listing a model in a catalog, or declaring `[model_providers.jev]`,
-does not associate an existing task with that provider.
+- Main thread 以 `thread-id + root_turn_id` 缓存每个用户回合的 effort。
+- Sub-Agent 以自己的 `thread-id` 永久锁定首次模型/effort，并保存父任务 ID。
+- 并发写入使用 SQLite WAL 和立即事务。
+- 数据库损坏时，原文件及 sidecar 会改名为 `.corrupt-<timestamp>*`，随后创建新库；新任务回退 `Sol medium`。
+- 删除状态库会清除所有锁定信息，应只在明确接受重新路由时操作。
 
-1. Inspect `./bin/codex-router status`: check `model_provider` and the redacted
-   `openai_base_url`, not just whether the service is running.
-2. Verify the main router has the enabled `jev` generic provider and the
-   `jev/auto` entry in `user-models.json`. A direct Codex provider declaration
-   is a separate configuration. Reload the router after restoring its routes;
-   its startup regenerates the gateway configuration from source.
-3. Preserve a user-owned `model_catalog_json`. With the built-in `openai`
-   provider, Codex supports a user-level `openai_base_url` pointing to the
-   router's authenticated loopback Responses entry. Use Codex's
-   `config/value/write` API for this setting; resolve the caller capability
-   locally from its protected file, never print it or put it in command
-   arguments. Leave other provider definitions and model defaults intact.
-4. Verify a small request through **4202 → Jev 4319 → native 4202**, then through
-   an ephemeral Codex invocation reading the saved configuration. Checking
-   Jev's health alone does not exercise the client transport.
-5. Quit and reopen Codex on the host Mac to reload the configuration before
-   retrying the existing task from desktop or mobile.
+## 失败语义
 
-The built-in OpenAI transport override was verified with Codex
-`0.155.0-alpha.9.2`; no switch to a different provider or catalog was needed.
-See the [official configuration documentation](https://learn.chatgpt.com/docs/config-file/config-advanced)
-for the distinction between the built-in endpoint override and custom providers.
+- TypeSafe/Jev 失败：保持已有路由；没有历史时 `Sol medium`。
+- 原生模型 429、额度耗尽或其他上游错误：原样返回，不重试到其他模型或外部 provider。
+- `jev-router.off`：跳过 Jev，仍遵守 Sol main 与安全回退；它不是外部 fallback。
+- SSE 会保留 Responses 事件并统一终止 response ID；非流式调用由最终 SSE 组装为 JSON。
 
-## Design notes
+## 升级 Codex Router 后
 
-- The edge emits SSE with no Content-Type; we always re-emit
-  `text/event-stream; charset=utf-8` on stream relays.
-- `stream: true` is forced upstream (the edge requires it); non-stream callers
-  get the final response object assembled from the SSE stream.
-- One Jev decision per request (≈0.6 s, included in total latency). Tool-loop
-  continuations are re-classified on the same last-user text; they land on the
-  same tier in practice, and everything is logged for tuning.
+```sh
+cd ~/.local/share/codex-router
+~/Code/jev-router-with-codex/integration/apply-codex-router-patch.sh "$PWD"
+./bin/model-router codex providers generic list --json
+./bin/refresh-catalog
+./bin/control picker set jev/auto show
+./bin/control router-default set jev/auto
+./bin/control service restart
+./bin/model-router codex doctor
+```
+
+确认 generic provider `jev` 指向 `http://127.0.0.1:4321/v1`，catalog 包含 `jev/auto`，且 status 显示 `model` 和 `router_default_model` 都是 `jev/auto`。
+
+## 已知验收边界
+
+没有有效 TypeSafe key 时，可验证代理、持久化、回退、原生 Responses/SSE 和 Codex resume 配置，但不能验证真实 Jev 的分类质量。修改 Codex 全局配置后需要完全退出并重新打开 Codex Desktop。

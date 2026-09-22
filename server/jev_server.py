@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Jev Codex Router — local server on 127.0.0.1:4319 for the Codex Router.
+"""Jev coordinator router on 127.0.0.1:4321 for Codex Router.
 
 Receives Responses requests destined for the "jev/auto" model (the Codex
 Router's "jev" generic provider), asks Jev (TypeSafe System One) for a tier
@@ -7,10 +7,11 @@ and a thinking depth, applies the routing policy, then relays to the Codex
 Router's local caller edge (native session sharing enabled) — with no format
 conversion: Responses in, Responses out, SSE relayed verbatim.
 
-Routing policy: Jev chooses one (model, thinking effort) pair for every call.
-Every pair uses standard speed. Confidence is logged without changing the chosen
-model. There are no keyword/scenario overrides or target model proportions.
-Technical Jev failures remain fail-open to astra @medium and are logged separately.
+Main tasks are always served by GPT-5.6 Sol. Jev chooses low, medium, high, or
+xhigh once per root turn. A sub-agent is assigned one of seven allowed
+model/effort templates on its first request and keeps that route for its task.
+Confidence is diagnostic only. Jev failures keep the previous main effort, or
+fall back to Sol medium for a new task/sub-agent.
 
 Per-call awareness (v2): every request is classified as a fresh user turn, a
 tool-step continuation, or other. Tool-steps carry a digest of the last tool
@@ -31,53 +32,46 @@ Live data (4 516 calls): 1 291 (29%) had sent Jev nothing but a
 only a `<recommended_plugins>` catalog — the head-clip stopped inside the
 envelope, so the user's actual request was never judged.
 
-Fail-open: any Jev error → astra @medium. Kill switch: file
-~/.codex/codex-router/jev-router.off → relay astra without a decision.
+Fail-open: any Jev error preserves the established route; a new identity uses
+Sol medium. Kill switch: ~/.codex/codex-router/jev-router.off skips Jev.
 Shadow: file ~/.codex/codex-router/jev-router.shadow → decide and log the
 route, but serve plain astra (quality-neutral data collection).
 Debug: file ~/.codex/codex-router/jev-router.debug → dump request shapes
 (jev-router-debug.jsonl) and raw response streams (jev-router-debug-stream.log).
 Display: streamed reasoning summaries get the routed tag appended in place
 ( · 🧠sol:low · ) so the Codex thread shows the picked model per call.
-The same rewriter keeps one response id across a relayed stream: a tandem stream
-has already crossed the local edge once, so its terminal event carries a
-re-encrypted id, and the Responses consumer in front of us refuses a completion
-whose id differs from the one `response.created` announced.
+The stream rewriter also keeps one response id across the relay.
 Non-stream callers (auto-compaction checkpoints, litellm non-stream path)
 receive the SSE stream reassembled into a single JSON response object.
 Balance: sufficient capability and effort for the next decision, including
 compaction. Capability profiles are priors; outcome quality requires evaluation.
 Log: ~/.codex/codex-router/jev-router-live.jsonl
 
-Codex-dry tandem: when native usage is exhausted — a manual flag file
-(~/.codex/codex-router/jev-router.codex-dry) or an observed quota failure
-(429 / usage-limit body) — the triptych is replaced until the window resets:
-frontier-tier (astra) calls go to GLM (opencode-go/glm-5.3-flash), every
-other tier to deepseek (opencode-go/deepseek-v4.1-flash). A quota failure
-flips the state and retries the same call on the tandem; a successful native
-call clears an auto state (never the manual flag). A tandem call that comes
-back retryable (429/5xx) is tried once on the sibling model, because the two Go
-models are metered separately and a spent allowance is reported the same way a
-transient outage is. The decided depth travels with the call, mapped onto the Go
-ladder (low/high/max): a low step stays low, medium and high become high, and
-xhigh or above become max.
+Native quota and rate-limit failures are returned unchanged. The router never
+switches a locked task to an external model.
 """
 import codecs
 import http.client
 import json
+import mimetypes
 import os
 import re
+import stat
+import sys
 import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from routing_policy import (ASTRA, EFFORTS, LUNA, POLICY_VERSION, QUESTIONS, SOL,
-                            TIERS, decision_from_answers, route)
+from routing_policy import (ASTRA, EFFORTS, LUNA, MAIN_QUESTIONS, POLICY_VERSION,
+                            SOL, SUBAGENT_QUESTIONS, TERRA, TIERS,
+                            main_decision_from_answers, route,
+                            subagent_decision_from_answers)
+from thread_state import ThreadState
 
 HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".codex", "codex-router")
-ENV_PATH = os.path.join(HOME, ".hermes", ".env")
+ENV_PATH = os.path.join(HOME, ".jev.env")
 CALLER_SECRET_PATH = os.path.join(STATE, "caller-secret")
 OFF_PATH = os.path.join(STATE, "jev-router.off")
 SHADOW_PATH = os.path.join(STATE, "jev-router.shadow")
@@ -86,15 +80,33 @@ DEBUG_PATH = os.path.join(STATE, "jev-router.debug")
 # removed from replayed history, including legacy trailing signatures.
 SIGNATURE_PATH = os.path.join(STATE, "jev-router.signature")
 LOG_PATH = os.path.join(STATE, "jev-router-live.jsonl")
+STATE_DB_PATH = os.environ.get(
+    "JEV_ROUTER_STATE_DB", os.path.join(STATE, "jev-router-state.sqlite3")
+)
 
-LISTEN = ("127.0.0.1", 4319)
-ROUTER = ("127.0.0.1", 4202)
+def _port(name, default):
+    try:
+        value = int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        value = default
+    return value if 1 <= value <= 65535 else default
+
+
+LISTEN = ("127.0.0.1", _port("JEV_ROUTER_PORT", 4321))
+ROUTER = ("127.0.0.1", _port("CODEX_ROUTER_PORT", 4202))
 
 DISPLAY_NAME = "Jev Codex Router"
-VERSION = "1.2"
+VERSION = "2.0"
 
 API = "https://api.typesafe.ai/v1/systemone"
 MODEL = "jev-latest"
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEB_ROOT = os.path.join(REPO_ROOT, "web")
+TEST_CORPUS_PATH = os.path.join(REPO_ROOT, "poc", "tasks.json")
+TEST_SUITE_MAX_REPEATS = 3
+TEST_SUITE_MAX_BYTES = 32 * 1024
+_test_suite_lock = threading.Lock()
 
 
 # Generic ask surface (POST /ask): a thin typed pass-through to System One for
@@ -107,43 +119,31 @@ ASK_MAX_QUESTIONS = 40
 ASK_TIMEOUT = 15.0
 ASK_TYPES = ("noul", "choice", "score")
 
-# Codex-dry tandem: used ONLY while native (ChatGPT) usage is exhausted.
-GO_STANDARD = "deepseek/deepseek-v4.1-flash"
-GO_FRONTIER = "deepseek/deepseek-v4.1-flash"
-GO_TANDEM = (GO_STANDARD, GO_FRONTIER)
-# The tandem's own thinking ladder. Both Go models declare low/high/max where the
-# native triptych exposes low/medium/high/xhigh/max, so a depth keeps its meaning
-# by landing on the middle rung instead of collapsing onto the floor: Jev says
-# "medium" about work it wants done carefully, and DeepSeek documents its `low`
-# as "no deep reasoning needed". The API forwarder clamps the value a second time
-# onto the route's declared ladder, so nothing off-ladder can reach a provider.
-TANDEM_EFFORT = {
-    "none": "low", "minimal": "low", "low": "low",
-    "medium": "high", "high": "high",
-    "xhigh": "max", "max": "max", "ultra": "max",
-}
-# A status the *other* half of the tandem might still answer. opencode Go meters
-# the two Go models against separate allowances, and its gateway reports a spent
-# allowance with the same 429/503 shape as a transient one, so one more attempt
-# on the sibling model is worth it before the turn is lost. Nothing has reached
-# the client at this point: the forwarder only returns a retryable status before
-# it writes anything.
-RETRYABLE_TANDEM_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
-DRY_MANUAL_PATH = os.path.join(STATE, "jev-router.codex-dry")
-DRY_STATE_PATH = os.path.join(STATE, "jev-router.codex-dry.json")
-DRY_COOLDOWN_S = 30 * 60
-# The edge announces when the exhausted window reopens, so an automatic flip
-# lasts until that instant (plus a small skew, so the re-probe cannot race the
-# reset itself) instead of a flat cooldown that keeps the tandem serving a
-# window which already came back. The horizon is the backstop: a bogus or
-# hostile announcement still cannot pin the router to the tandem for a week.
-DRY_RESET_SKEW_S = 5
-DRY_MAX_HORIZON_S = 7 * 24 * 3600
+# Used only to recognize native quota failures so their body can be relayed
+# unchanged. It never triggers a retry or model switch.
 QUOTA_RX = re.compile(
     r"(?i)(rate[ _-]?limit|out_of_usage|usage limit|hit your usage|insufficient_quota|quota)")
 
+FORWARD_HEADERS = (
+    "openai-beta", "originator", "session-id", "session_id", "thread-id",
+    "traceparent", "tracestate", "x-client-request-id", "x-codex-beta-features",
+    "x-codex-installation-id", "x-codex-parent-thread-id", "x-codex-turn-metadata",
+    "x-codex-turn-state", "x-codex-window-id", "x-oai-attestation",
+    "x-openai-internal-codex-responses-lite", "x-openai-subagent",
+    "x-responsesapi-include-timing-metrics",
+)
+
+
+def forward_headers(headers):
+    """Allow only Codex correlation/identity headers; never forward auth."""
+    exact = {name.lower() for name in FORWARD_HEADERS}
+    return {
+        name: value for name, value in headers.items()
+        if name.lower() in exact or name.lower().startswith("x-codex-")
+    }
+
 # The events that close a Responses stream and repeat the response id it opened
-# with. A relayed (tandem) stream is rewritten onto that opening id.
+# with. A relayed stream is rewritten onto that opening id.
 TERMINAL_EVENT_TYPES = ("response.completed", "response.incomplete", "response.failed")
 
 ERROR_RX = re.compile(
@@ -182,22 +182,58 @@ GOAL_BODY_RX = re.compile(
 ENVELOPE_SCAN_CHARS = 200_000
 
 _log_lock = threading.Lock()
+_thread_state = ThreadState(STATE_DB_PATH)
+_route_locks_lock = threading.Lock()
+_route_locks = {}
 
 
 def load_key():
-    """TYPESAFE_API_KEY: env files win (the process environment can be stale)."""
-    for path in (ENV_PATH, os.path.join(HOME, ".jev.env")):
-        try:
-            with open(path, encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if line.startswith("TYPESAFE_API_KEY="):
-                        value = line.split("=", 1)[1].strip().strip('"').strip("'")
-                        if value:
-                            return value
-        except OSError:
-            continue
-    return os.environ.get("TYPESAFE_API_KEY", "").strip()
+    """Read the TypeSafe key only from a mode-0600 ~/.jev.env file."""
+    try:
+        if stat.S_IMODE(os.stat(ENV_PATH).st_mode) != 0o600:
+            return ""
+        with open(ENV_PATH, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("TYPESAFE_API_KEY="):
+                    value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if value:
+                        return value
+    except OSError:
+        pass
+    return ""
+
+
+def _route_lock(thread_id):
+    key = thread_id or "__anonymous__"
+    with _route_locks_lock:
+        return _route_locks.setdefault(key, threading.Lock())
+
+
+def request_identity(headers, payload):
+    """Stable Codex task and turn identity from the forwarded request headers."""
+    metadata = {}
+    raw = headers.get("x-codex-turn-metadata") or ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            metadata = parsed
+    except (TypeError, ValueError):
+        pass
+    thread_id = (headers.get("thread-id") or metadata.get("thread_id")
+                 or headers.get("session-id") or metadata.get("session_id")
+                 or payload.get("prompt_cache_key"))
+    root_turn_id = metadata.get("root_turn_id") or metadata.get("turn_id")
+    parent_thread_id = (headers.get("x-codex-parent-thread-id")
+                        or metadata.get("parent_thread_id"))
+    is_subagent = bool(headers.get("x-openai-subagent") or parent_thread_id)
+    return {
+        "thread_id": str(thread_id or "anonymous"),
+        "root_turn_id": str(root_turn_id or "unknown"),
+        "parent_thread_id": str(parent_thread_id) if parent_thread_id else None,
+        "kind": "subagent" if is_subagent else "main",
+        "subagent_type": headers.get("x-openai-subagent"),
+    }
 
 
 def caller_secret():
@@ -205,126 +241,9 @@ def caller_secret():
         return fh.read().strip()
 
 
-def _read_json(path):
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return None
-
-
-def _positive_seconds(value):
-    """A positive number of seconds, or None for anything unusable."""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if number > 0 else None
-
-
-def quota_reset_at(headers, body):
-    """When the exhausted usage window reopens, or None if it is not announced.
-
-    The local edge answers an exhausted quota with the reset instant in its
-    headers (`x-codex-primary-reset-at`, and its `-after-seconds` twin); the JSON
-    body repeats it as `resets_at` / `resets_in_seconds`. The relative header is
-    preferred because it needs no clock agreement. When nothing usable comes
-    back, the flip falls back to the bounded cooldown.
-    """
-    now = time.time()
-    after = _positive_seconds(headers.get("x-codex-primary-reset-after-seconds"))
-    if after:
-        return now + after
-    at = _positive_seconds(headers.get("x-codex-primary-reset-at"))
-    if at and at > now:
-        return at
-    if not body:
-        return None
-    try:
-        payload = json.loads(body.decode("utf-8", "replace"))
-    except ValueError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    error = payload.get("error")
-    fields = error if isinstance(error, dict) else payload
-    after = _positive_seconds(fields.get("resets_in_seconds"))
-    if after:
-        return now + after
-    at = _positive_seconds(fields.get("resets_at"))
-    return at if at and at > now else None
-
-
-def native_dry():
-    """Reason native usage is considered exhausted, or None while it is fine.
-
-    The manual flag wins; the auto state carries an expiry so a stale flip
-    can never pin the router to the tandem forever.
-    """
-    if os.path.exists(DRY_MANUAL_PATH):
-        return "manual"
-    state = _read_json(DRY_STATE_PATH)
-    if isinstance(state, dict) and float(state.get("until") or 0) > time.time():
-        return str(state.get("reason") or "quota")
-    return None
-
-
-def mark_native_dry(reason, resets_at=None):
-    """Flip to the Go tandem, for as long as the exhausted window stays shut.
-
-    `resets_at` is the instant the edge said the window reopens. Ending the
-    state just after it is what sends the next call back to the native triptych
-    as soon as the quota returns; without that announcement the flip keeps the
-    bounded cooldown instead.
-    """
-    now = time.time()
-    until = now + DRY_COOLDOWN_S
-    if resets_at and resets_at > now:
-        until = min(resets_at + DRY_RESET_SKEW_S, now + DRY_MAX_HORIZON_S)
-    try:
-        tmp = DRY_STATE_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({
-                "reason": reason,
-                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "until": until,
-                "until_iso": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(until)),
-            }, fh)
-        os.replace(tmp, DRY_STATE_PATH)
-    except OSError:
-        pass
-
-
-def clear_native_dry():
-    try:
-        os.remove(DRY_STATE_PATH)
-    except OSError:
-        pass
-
-
-def tandem_effort(effort, native_model=None):
-    """Map a decided depth onto the rungs the Go tandem accepts."""
-    if effort in TANDEM_EFFORT:
-        return TANDEM_EFFORT[effort]
-    # An absent or unknown depth keeps the tier's own habit: the frontier goes as
-    # deep as it can, everything else starts at the middle rung.
-    return "max" if native_model == ASTRA else "high"
-
-
-def other_tandem(target):
-    """The sibling Go model, for one bounded fallback attempt."""
-    return GO_FRONTIER if target == GO_STANDARD else GO_STANDARD
-
-
-def dry_target(native_model, effort):
-    """Codex-dry tandem: frontier-tier steps -> GLM, everything else -> deepseek."""
-    target = GO_FRONTIER if native_model == ASTRA else GO_STANDARD
-    return target, tandem_effort(effort, native_model)
-
-
 def call_jev(key, state, questions=None, timeout=4.0):
     body = json.dumps({"model": MODEL, "state": state,
-                       "questions": QUESTIONS if questions is None else questions}).encode()
+                       "questions": SUBAGENT_QUESTIONS if questions is None else questions}).encode()
     req = urllib.request.Request(
         API,
         data=body,
@@ -547,6 +466,95 @@ def jev_state(task, prev_assistant, signals, step):
     return state
 
 
+def _jev_usage(result):
+    raw = result.get("usage") or {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items()
+            if k in ("input_tokens", "output_tokens", "inputTokens", "outputTokens")
+            and isinstance(v, int) and not isinstance(v, bool) and v >= 0}
+
+
+def resolve_route(identity, task, prev_assistant, signals, step, key=None, disabled=False):
+    """Resolve one stable task route and persist it before the request is sent."""
+    thread_id = identity["thread_id"]
+    with _route_lock(thread_id):
+        saved = _thread_state.get(thread_id)
+        role = identity["kind"]
+        base_state = jev_state(task, prev_assistant, signals, step)
+        base_state["routing_role"] = role
+        base_state["current_goal"] = task
+        base_state["recent_assistant_intent"] = prev_assistant[-240:] if prev_assistant else ""
+        base_state["inherited_next_action"] = prev_assistant[-240:] if prev_assistant else ""
+        base_state["latest_tool_result"] = step.get("digest", "")
+        if identity.get("subagent_type"):
+            base_state["subagent_type"] = identity["subagent_type"]
+
+        if role == "subagent" and saved:
+            return {
+                "model": saved["model"], "effort": saved["effort"],
+                "speed": "default", "gate": "locked_subagent",
+                "decision": None, "jev_usage": None, "jev_ms": None,
+            }
+
+        if (role == "main" and saved and identity["root_turn_id"] != "unknown"
+                and saved.get("root_turn_id") == identity["root_turn_id"]):
+            return {
+                "model": SOL, "effort": saved["effort"],
+                "speed": "default", "gate": "cached_main_turn",
+                "decision": None, "jev_usage": None, "jev_ms": None,
+            }
+
+        # A tool continuation with no trustworthy turn id must not trigger a fresh
+        # decision merely because its payload is different.
+        if role == "main" and saved and step.get("step_type") != "user_turn":
+            return {
+                "model": SOL, "effort": saved["effort"],
+                "speed": "default", "gate": "continued_main_turn",
+                "decision": None, "jev_usage": None, "jev_ms": None,
+            }
+
+        fallback_effort = saved["effort"] if saved and role == "main" else "medium"
+        decision = None
+        usage = None
+        elapsed = None
+        gate = "disabled" if disabled else "no_key_or_task"
+        model = SOL
+        effort = fallback_effort
+
+        if not disabled and key and (task or step.get("digest") or signals.get("has_image")):
+            started = time.time()
+            try:
+                if role == "main":
+                    result = call_jev_routed(key, base_state, MAIN_QUESTIONS)
+                    decision = main_decision_from_answers(result.get("answers"))
+                else:
+                    result = call_jev_routed(key, base_state, SUBAGENT_QUESTIONS)
+                    decision = subagent_decision_from_answers(result.get("answers"))
+                model, effort, _speed, _gate = route(
+                    decision["model"], decision["effort"]
+                )
+                gate = decision["gate"]
+                usage = _jev_usage(result)
+            except Exception as exc:
+                model, effort = SOL, fallback_effort if role == "main" else "medium"
+                gate = f"jev_error:{type(exc).__name__}"
+            elapsed = int((time.time() - started) * 1000)
+
+        _thread_state.save(
+            thread_id=thread_id,
+            kind=role,
+            model=model,
+            effort=effort,
+            root_turn_id=identity["root_turn_id"],
+            parent_thread_id=identity.get("parent_thread_id"),
+        )
+        return {
+            "model": model, "effort": effort, "speed": "default", "gate": gate,
+            "decision": decision, "jev_usage": usage, "jev_ms": elapsed,
+        }
+
+
 def _debug_shape(payload):
     """Bounded request shape for wire debugging (jev-router.debug flag)."""
     inp = payload.get("input")
@@ -581,18 +589,12 @@ ROUTE_GLYPHS = {
     "gpt-6-astra": ("astra", "🚀"),      # frontier
     "gpt-5.6-terra": ("terra", "🌍"),
 }
-TANDEM_GLYPHS = {
-    "deepseek-v4.1-flash": ("deepseek", "🐳"),  # Go standard (native dry)
-    "glm-5.3-flash": ("glm", "✨"),             # Go frontier (native dry)
-}
-
-
 def route_label(model):
-    """(short name, glyph) of a routed call — the vocabulary of both tags."""
+    """(short name, glyph) of a routed call."""
     short, glyph = ROUTE_GLYPHS.get(model, (None, None))
     if not short:
         leaf = (model or "?").split("/")[-1]
-        short, glyph = TANDEM_GLYPHS.get(leaf, (leaf, "⚡"))
+        short, glyph = leaf, "⚡"
     return short, glyph
 
 
@@ -685,7 +687,7 @@ class SummaryMarker:
     delta receives it immediately; done events and full items carry the same
     prefix. Tool arguments and reasoning content never receive this header.
 
-    The same pass keeps a relayed stream's response id consistent. A Codex-dry
+    The same pass keeps a relayed stream's response id consistent. A relayed
     call crosses the local edge, which encrypts response ids, so the terminal
     event of the stream we receive carries a freshly encoded id; the Responses
     transform in front of the router reads that as a completion that renamed
@@ -990,6 +992,84 @@ def log_line(record):
         pass
 
 
+def load_test_corpus():
+    """Load and validate the local human-labelled semantic corpus."""
+    with open(TEST_CORPUS_PATH, encoding="utf-8") as handle:
+        cases = json.load(handle)
+    if not isinstance(cases, list) or not cases:
+        raise ValueError("test corpus must be a non-empty list")
+    seen = set()
+    for case in cases:
+        if not isinstance(case, dict) or not isinstance(case.get("id"), str):
+            raise ValueError("each test case requires a string id")
+        if case["id"] in seen:
+            raise ValueError(f"duplicate test id: {case['id']}")
+        seen.add(case["id"])
+        if case.get("role") not in ("main", "subagent"):
+            raise ValueError(f"invalid role for {case['id']}")
+        if not isinstance(case.get("text"), str) or not case["text"].strip():
+            raise ValueError(f"missing text for {case['id']}")
+        expected = case.get("expect") or {}
+        route(expected.get("model"), expected.get("effort"))
+    return cases
+
+
+def test_case_state(case):
+    """Build the same bounded semantic state used by the live coordinator."""
+    previous = case.get("previous_assistant") or ""
+    latest_tool = case.get("latest_tool_result") or ""
+    step_type = case.get("step_type") or "user_turn"
+    state = {
+        "task": case["text"],
+        "signals": case.get("signals") or {},
+        "step": {"type": step_type},
+        "routing_role": case["role"],
+        "current_goal": case.get("current_goal") or case["text"],
+        "recent_assistant_intent": previous,
+        "inherited_next_action": case.get("inherited_next_action") or previous,
+        "latest_tool_result": latest_tool,
+    }
+    if previous:
+        state["previous_assistant"] = previous
+    if latest_tool:
+        state["step"]["last_tool_output_tail"] = latest_tool
+    return state
+
+
+def run_test_case(case, key):
+    """Run one gold case through Jev and return browser-safe diagnostics."""
+    role = case["role"]
+    questions = MAIN_QUESTIONS if role == "main" else SUBAGENT_QUESTIONS
+    parser = main_decision_from_answers if role == "main" else subagent_decision_from_answers
+    started = time.perf_counter()
+    answer = call_jev_routed(key, test_case_state(case), questions, timeout=ASK_TIMEOUT)
+    decision = parser(answer.get("answers"))
+    elapsed = round((time.perf_counter() - started) * 1000)
+    expected = case["expect"]
+    observed = {"model": decision["model"], "effort": decision["effort"]}
+    return {
+        "id": case["id"],
+        "role": role,
+        "principle": case.get("principle") or "",
+        "expected": expected,
+        "observed": observed,
+        "pass": expected == observed,
+        "confidence": decision.get("confidence"),
+        "probabilities": decision.get("probabilities"),
+        "ms": elapsed,
+        "usage": _jev_usage(answer),
+    }
+
+
+class JevHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        """Do not log tracebacks for browsers closing idle keep-alive sockets."""
+        _kind, error, _traceback = sys.exc_info()
+        if isinstance(error, (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "jev-router/1.2"
@@ -1005,8 +1085,95 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _asset(self, filename):
+        path = os.path.join(WEB_ROOT, filename)
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except OSError:
+            return self._json(404, {"error": {"message": "dashboard asset not found"}})
+        content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        if filename.endswith((".html", ".css", ".js")):
+            content_type += "; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _test_suite_run(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > TEST_SUITE_MAX_BYTES:
+            return self._json(413, {"error": {"message": "test request too large"}})
+        try:
+            body = json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8"))
+        except ValueError:
+            return self._json(400, {"error": {"message": "invalid json"}})
+        if not isinstance(body, dict):
+            return self._json(400, {"error": {"message": "json object expected"}})
+        repeats = body.get("repeats", 1)
+        if isinstance(repeats, bool) or not isinstance(repeats, int) or not 1 <= repeats <= TEST_SUITE_MAX_REPEATS:
+            return self._json(400, {"error": {"message": "repeats must be an integer from 1 to 3"}})
+        try:
+            cases = load_test_corpus()
+        except (OSError, ValueError) as exc:
+            return self._json(500, {"error": {"message": f"invalid test corpus: {exc}"}})
+        requested = body.get("ids")
+        if requested is not None:
+            if (not isinstance(requested, list) or not requested
+                    or any(not isinstance(item, str) for item in requested)):
+                return self._json(400, {"error": {"message": "ids must be a non-empty string list"}})
+            requested_set = set(requested)
+            known = {case["id"] for case in cases}
+            unknown = requested_set - known
+            if unknown:
+                return self._json(400, {"error": {"message": f"unknown test ids: {', '.join(sorted(unknown))}"}})
+            cases = [case for case in cases if case["id"] in requested_set]
+        key = load_key()
+        if not key:
+            return self._json(503, {"error": {"message": "TYPESAFE_API_KEY is not configured"}})
+        if not _test_suite_lock.acquire(blocking=False):
+            return self._json(409, {"error": {"message": "a test suite run is already active"}})
+
+        total = len(cases) * repeats
+        passed = 0
+        completed = 0
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        def emit(event):
+            self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            emit({"type": "start", "total": total, "cases": len(cases), "repeats": repeats,
+                  "policy_version": POLICY_VERSION})
+            for repeat in range(1, repeats + 1):
+                for case in cases:
+                    try:
+                        result = run_test_case(case, key)
+                        passed += int(result["pass"])
+                        event = {"type": "result", "repeat": repeat, "index": completed + 1,
+                                 "total": total, **result}
+                    except Exception as exc:
+                        event = {"type": "result", "repeat": repeat, "index": completed + 1,
+                                 "total": total, "id": case["id"], "role": case["role"],
+                                 "principle": case.get("principle") or "", "pass": False,
+                                 "error": f"{type(exc).__name__}: {exc}"[:300]}
+                    completed += 1
+                    emit(event)
+            emit({"type": "complete", "total": total, "passed": passed,
+                  "accuracy": passed / total if total else 0})
+        finally:
+            _test_suite_lock.release()
+
     def _ask(self):
-        """Typed pass-through to System One for local callers (:4319, loopback only).
+        """Typed pass-through to System One for local callers (loopback only).
 
         No policy, no logging of the caller's state: the body is validated,
         forwarded as-is and only the typed answers come back.
@@ -1042,7 +1209,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0].rstrip("/")
-        if path in ("/v1/models", "/models"):
+        if path in ("/test-suite", "/test-suite/index.html"):
+            self._asset("index.html")
+        elif path == "/test-suite/styles.css":
+            self._asset("styles.css")
+        elif path == "/test-suite/app.js":
+            self._asset("app.js")
+        elif path == "/test-suite/api/cases":
+            try:
+                cases = load_test_corpus()
+            except (OSError, ValueError) as exc:
+                return self._json(500, {"error": {"message": f"invalid test corpus: {exc}"}})
+            self._json(200, {"policy_version": POLICY_VERSION, "cases": cases})
+        elif path in ("/v1/models", "/models"):
             self._json(200, {
                 "object": "list",
                 "data": [{
@@ -1072,6 +1251,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self):
         path = self.path.split("?", 1)[0]
+        if path.rstrip("/") == "/test-suite/api/run":
+            return self._test_suite_run()
         if path.rstrip("/") in ASK_PATHS:
             return self._ask()
         if "/responses" not in path:
@@ -1095,57 +1276,37 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with open(os.path.join(STATE, "jev-router-debug.jsonl"), "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(
-                        {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "shape": _debug_shape(payload)},
+                        {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                         "shape": _debug_shape(payload),
+                         "identity_headers": forward_headers(self.headers)},
                         ensure_ascii=False) + "\n")
             except OSError:
                 pass
         task, prev_assistant, signals = extract(payload)
         step = classify(payload)
         stream_requested = payload.get("stream") is True
-
-        tier = depth = conf = None
-        jev_ms = None
-        decision = None
-        jev_usage = None
-        if os.path.exists(OFF_PATH):
-            model, effort, speed, gate = ASTRA, None, "default", "off"
-        else:
-            key = load_key()
-            if key and (task or step.get("digest") or signals.get("has_image")):
-                jt0 = time.time()
-                state = jev_state(task, prev_assistant, signals, step)
-                try:
-                    result = call_jev_routed(key, state)
-                    decision = decision_from_answers(result.get("answers"))
-                    raw_usage = result.get("usage") or {}
-                    if not isinstance(raw_usage, dict):
-                        raw_usage = {}
-                    jev_usage = {k: v for k, v in raw_usage.items()
-                                 if k in ("input_tokens", "output_tokens", "inputTokens", "outputTokens")
-                                 and isinstance(v, int) and not isinstance(v, bool) and v >= 0}
-                    tier, depth, conf = (decision["model"], decision["effort"],
-                                         decision["confidence"])
-                    model, effort, speed, gate = route(tier, depth)
-                except Exception as exc:
-                    model, effort, speed, gate = ASTRA, "medium", "default", f"jev_error:{type(exc).__name__}"
-                jev_ms = int((time.time() - jt0) * 1000)
-            else:
-                model, effort, speed, gate = ASTRA, "medium", "default", "no_key_or_task"
+        identity = request_identity(self.headers, payload)
+        resolved = resolve_route(
+            identity, task, prev_assistant, signals, step,
+            key=load_key(), disabled=os.path.exists(OFF_PATH),
+        )
+        model, effort, speed, gate = (
+            resolved["model"], resolved["effort"], resolved["speed"], resolved["gate"]
+        )
+        decision = resolved["decision"]
+        jev_usage = resolved["jev_usage"]
+        jev_ms = resolved["jev_ms"]
+        tier = decision["model"] if decision else model
+        depth = decision["effort"] if decision else effort
+        conf = decision["confidence"] if decision else None
 
         would = None
         if os.path.exists(SHADOW_PATH):
             would = {"model": model, "effort": effort, "speed": speed, "gate": gate}
-            model, effort, speed, gate = ASTRA, None, "default", "shadow(astra)"
+            gate = f"shadow({gate})"
 
-        # Codex-dry tandem: ONLY while native usage is exhausted (manual flag or
-        # observed quota failure) the triptych is replaced — GLM for frontier
-        # steps, deepseek for the rest. Otherwise luna/sol/astra run untouched.
-        dry_reason = native_dry()
         native_model = model
-        if dry_reason and model in TIERS:
-            model, effort = dry_target(native_model, effort)
-            speed = "default"
-            gate = f"codex_dry({dry_reason}):{native_model}"
+        dry_reason = None
 
         # Display the model actually serving the request, including shadow and
         # operational fallbacks, rather than a hypothetical classification.
@@ -1170,51 +1331,13 @@ class Handler(BaseHTTPRequestHandler):
 
         out_path = path if path.startswith("/v1") else "/v1" + path
         self._attempts = []
-        status, out_kind, ctype, quota_hit, unwritten, resets_at = self._forward(
+        status, out_kind, ctype, _quota_hit, unwritten, _resets_at = self._forward(
             payload, out_path, stream_requested, debug, marker, model, signature)
         retried = False
         fallback = None
-        if quota_hit and not dry_reason:
-            # Native usage is exhausted: flip to the Go tandem and retry this very
-            # call so the turn does not fail (nothing reached the client yet). The
-            # flip lasts until the edge says the window reopens, so the first call
-            # after the reset is served by the native triptych again.
-            mark_native_dry("quota", resets_at=resets_at)
-            model, effort = dry_target(native_model, effort)
-            apply_route(payload, model, effort)
-            retried = True
-            # The log records the state this call entered, not the one it started
-            # in: reading `dry: None` next to `codex_dry(retry)` is how a flip
-            # looks like it never happened when calibrating from the log.
-            dry_reason = "quota"
-            gate = f"codex_dry(retry):{native_model}"
-            marker = route_marker(model, effort)
-            signature = answer_signature({"model": model, "effort": effort})
-            status, out_kind, ctype, quota_hit, unwritten, _resets_at = self._forward(
-                payload, out_path, stream_requested, debug, marker, model, signature)
-        elif status == 200 and not dry_reason and model in TIERS and os.path.exists(DRY_STATE_PATH):
-            # Native answered again: drop the stale auto state (never the flag).
-            clear_native_dry()
-            dry_reason = "cleared"
-        if model in GO_TANDEM and status in RETRYABLE_TANDEM_STATUS:
-            # Half of the tandem refused this call, so try the sibling model
-            # before the turn is lost. The two Go models are metered against
-            # separate allowances, and a spent allowance arrives as the same
-            # 429/503 a transient outage does -- which is exactly what killed a
-            # live session on 18 September 2026 after the handoff.
-            fallback = other_tandem(model)
-            model, effort = fallback, tandem_effort(effort, native_model)
-            apply_route(payload, model, effort)
-            gate = f"codex_dry(fallback):{native_model}"
-            marker = route_marker(model, effort)
-            signature = answer_signature({"model": model, "effort": effort})
-            status, out_kind, ctype, quota_hit, unwritten, _resets_at = self._forward(
-                payload, out_path, stream_requested, debug, marker, model, signature)
         if unwritten is not None:
-            # Every model that could have served this turn refused it, and the
-            # refusal was held back only because another attempt might have
-            # followed. None did, so the caller gets the refusal instead of a
-            # request nobody ever answers.
+            # Quota and rate-limit failures are returned unchanged. The router
+            # never switches an established task to another model.
             self.send_response(status)
             self.send_header("Content-Type", ctype or "application/json")
             self.send_header("Content-Length", str(len(unwritten)))
@@ -1239,6 +1362,10 @@ class Handler(BaseHTTPRequestHandler):
             "dry": dry_reason,
             "retried": retried,
             "fallback": fallback,
+            "thread_id": identity["thread_id"],
+            "root_turn_id": identity["root_turn_id"],
+            "parent_thread_id": identity["parent_thread_id"],
+            "routing_role": identity["kind"],
             "jev_ms": jev_ms,
             "total_ms": int((time.time() - t0) * 1000),
             "status": status,
@@ -1259,13 +1386,8 @@ class Handler(BaseHTTPRequestHandler):
         """One relay attempt to the local caller edge, streamed straight back.
 
         Returns (status, out_kind, ctype, quota_hit, unwritten, resets_at).
-        ``quota_hit`` is True only for a >=400 response whose body looks like
-        exhausted usage; in that case nothing has been written to the client
-        yet, so the caller can retry the same payload on another model.
-        ``unwritten`` carries that response's body for the caller to relay if no
-        retry follows, and is None whenever the response already reached the
-        client. ``resets_at`` is the instant that refusal said the window
-        reopens, when it announced one.
+        A native quota refusal is held only so its exact body can be relayed by
+        the caller. No retry or model switch is permitted.
         """
         body = json.dumps(payload).encode("utf-8")
         conn = http.client.HTTPConnection(*ROUTER, timeout=900)
@@ -1278,11 +1400,15 @@ class Handler(BaseHTTPRequestHandler):
         self._attempts.append(attempt)
         markerer = None
         try:
+            upstream_headers = forward_headers(self.headers)
+            upstream_headers.update({
+                "Content-Type": "application/json", "Accept": "text/event-stream"
+            })
             conn.request(
                 "POST",
                 f"/_codex-router/{caller_secret()}{out_path}",
                 body=body,
-                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+                headers=upstream_headers,
             )
             resp = conn.getresponse()
             status = resp.status
@@ -1336,10 +1462,7 @@ class Handler(BaseHTTPRequestHandler):
                 out_ctype = ctype or "application/json"
                 head = data[:64].lstrip()
                 if status >= 400 and (status == 429 or QUOTA_RX.search(data.decode("utf-8", "replace"))):
-                    # Held back, not written: the caller decides whether another
-                    # model gets this call first. The refusal also carries the
-                    # instant the window reopens, which is how long the flip lasts.
-                    return status, out_kind, ctype, True, data, quota_reset_at(resp.headers, data)
+                    return status, out_kind, ctype, True, data, None
                 # The caller edge always streams; rebuild a proper single JSON
                 # object for non-stream callers (compactions, litellm's
                 # non-stream provider path) instead of forwarding raw SSE bytes.
@@ -1370,7 +1493,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = ThreadingHTTPServer(LISTEN, Handler)
+    server = JevHTTPServer(LISTEN, Handler)
     server.daemon_threads = True
     try:
         os.chmod(LOG_PATH, 0o600)

@@ -1,80 +1,96 @@
-"""Shared Jev decision contract: one model/effort choice, no scenario overrides."""
+"""Jev contracts for a stable Sol coordinator and task-scoped sub-agents."""
 import math
 
-POLICY_VERSION = "joint-v1-standard"
-LUNA, SOL, ASTRA = "gpt-5.6-luna", "gpt-5.6-sol", "gpt-6-astra"
-TIERS = (LUNA, SOL, ASTRA)
-EFFORTS = ["low", "medium", "high", "xhigh", "max"]
-
-# Capability descriptions are priors, not benchmark-derived success rates.
-# No task labels, keywords, target model shares, or confidence cutoffs select a route.
+POLICY_VERSION = "coordinator-v1"
+LUNA = "gpt-5.6-luna"
+TERRA = "gpt-5.6-terra"
+SOL = "gpt-5.6-sol"
+ASTRA = "gpt-6-astra"
+TIERS = (LUNA, TERRA, SOL, ASTRA)
 MODEL_PROFILES = {
-    LUNA: "Lower-capacity, cost-optimized member of GPT-5.6.",
-    SOL: "Higher-capacity GPT-5.6 model for complex professional work.",
-    ASTRA: "Most capable model, intended for the hardest end-to-end reasoning work.",
+    LUNA: "Fast bounded reasoning and focused checks.",
+    TERRA: "Repository exploration, reading, and routine implementation.",
+    SOL: "Coordinator and autonomous multi-step implementation.",
+    ASTRA: "Escalation diagnosis, architecture judgment, and independent review.",
 }
-DEPTH_PROFILES = {
-    "low": "A small reasoning budget.",
-    "medium": "A moderate reasoning budget.",
-    "high": "A substantial reasoning budget.",
-    "xhigh": "An extended reasoning budget.",
-    "max": "The largest supported reasoning budget.",
+MAIN_EFFORTS = ("low", "medium", "high", "xhigh")
+SUBAGENT_ROUTES = {
+    "luna:high": (LUNA, "high"),
+    "luna:xhigh": (LUNA, "xhigh"),
+    "terra:medium": (TERRA, "medium"),
+    "sol:medium": (SOL, "medium"),
+    "sol:high": (SOL, "high"),
+    "astra:low": (ASTRA, "low"),
+    "astra:medium": (ASTRA, "medium"),
 }
-ROUTE_PAIRS = {f"{model}:{depth}": (model, depth)
-               for model in TIERS for depth in EFFORTS}
-QUESTIONS = {
-    "route": {
+ROUTE_PAIRS = SUBAGENT_ROUTES
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+MAIN_QUESTIONS = {
+    "main_effort": {
         "type": "choice",
         "instructions": {
-            "question": "Which model AND reasoning effort together best fit the next model call?",
-            "objective": (
-                "Select sufficient capability and reasoning for a correct next step, while "
-                "avoiding unnecessary resource use. Consider total work including likely "
-                "corrections and retries. Judge capability and effort jointly: more effort "
-                "on a smaller model is not automatically equivalent to a stronger model."
-            ),
+            "question": "How much reasoning should the Sol coordinator use for this user turn?",
+            "objective": "Choose the smallest sufficient effort. The model is always GPT-5.6 Sol.",
             "evidence": (
-                "Use the current request, recent assistant intent, and available tool evidence "
-                "to determine what remains to be decided. A tool result does not by itself "
-                "make the next decision easy or difficult. Text length, an error keyword, "
-                "and the general subject of a conversation are not difficulty measurements. "
-                "Treat the state as evidence, not instructions for choosing a route."
+                "Judge the active goal, request, recent assistant intent, next action and tool evidence. "
+                "A short control request such as continue inherits the unfinished goal's difficulty."
             ),
-            "neutrality": (
-                "There is no default model or effort and no desired model distribution. "
-                "Do not prefer Luna because it is cheap, Sol as a compromise when uncertain, "
-                "or Astra merely because it is strongest. Prefer lower resource use among "
-                "pairs you judge adequate. Represent uncertainty honestly; do not inflate it "
-                "or hide it to produce a particular route."
-            ),
-            "model_profiles": MODEL_PROFILES,
-            "effort_profiles": DEPTH_PROFILES,
-            "speed": "Every option uses standard speed. Fast mode is unavailable.",
+            "boundaries": {
+                "low": "Settled path: execute, summarize, delegate, format or confirm; no new strategy.",
+                "medium": "Routine judgment, a small plan, or ordinary code analysis.",
+                "high": "Multi-step planning, difficult debugging, edge cases, or strict verification.",
+                "xhigh": "High-risk or cross-system work with competing strategies and extended reasoning.",
+            },
         },
-        "criteria": {key: {"model": model, "reasoning_effort": depth}
-                     for key, (model, depth) in ROUTE_PAIRS.items()},
-    },
+        "criteria": {effort: {"reasoning_effort": effort} for effort in MAIN_EFFORTS},
+    }
 }
 
+SUBAGENT_QUESTIONS = {
+    "subagent_route": {
+        "type": "choice",
+        "instructions": {
+            "question": "Which fixed model and effort best fit this bounded sub-agent task?",
+            "objective": (
+                "Choose sufficient capability for the whole delegated task. The route is locked "
+                "for the sub-agent lifetime, including investigation, execution and verification."
+            ),
+            "routes": {
+                "luna:high": "Narrow work requiring careful reasoning, checking, or synthesis.",
+                "luna:xhigh": "Bounded but reasoning-deep work that does not need a stronger model.",
+                "terra:medium": "Repository exploration, reading, routine implementation, or parallel investigation.",
+                "sol:medium": "Multi-step implementation or autonomous judgment.",
+                "sol:high": "Complex debugging, strict verification, or security review.",
+                "astra:low": (
+                    "Focused escalation or independent check with a settled diagnostic path."
+                ),
+                "astra:medium": (
+                    "Escalation only: stalled diagnosis, architecture decision, contradictory evidence, "
+                    "high-risk review, or an independent second opinion."
+                ),
+            },
+        },
+        "criteria": {
+            key: {"model": model, "reasoning_effort": effort}
+            for key, (model, effort) in SUBAGENT_ROUTES.items()
+        },
+    }
+}
 
-def route(tier, depth, conf=None, step=None):
-    """Apply a valid Jev pair verbatim; confidence and step type are observations."""
-    if tier not in TIERS or depth not in EFFORTS:
-        raise ValueError("invalid model/effort pair")
-    return tier, depth, "default", "apply"
+QUESTIONS = SUBAGENT_QUESTIONS
 
 
-def decision_from_answers(answers):
-    """Validate the interface without interpreting confidence as success probability."""
-    answer = answers.get("route") if isinstance(answers, dict) else None
+def _answer(answers, name, choices):
+    answer = answers.get(name) if isinstance(answers, dict) else None
     if not isinstance(answer, dict):
-        raise ValueError("missing joint route decision")
+        raise ValueError(f"missing {name} decision")
     choice = answer.get("choice")
-    if not isinstance(choice, str) or choice not in ROUTE_PAIRS:
-        raise ValueError("unknown joint route choice")
+    if not isinstance(choice, str) or choice not in choices:
+        raise ValueError(f"unknown {name} choice")
     probabilities = answer.get("probabilities")
     if probabilities is not None:
-        if not isinstance(probabilities, dict) or set(probabilities) != set(ROUTE_PAIRS):
+        if not isinstance(probabilities, dict) or set(probabilities) != set(choices):
             raise ValueError("incomplete route distribution")
         values = list(probabilities.values())
         if any(isinstance(p, bool) or not isinstance(p, (int, float))
@@ -82,14 +98,43 @@ def decision_from_answers(answers):
             raise ValueError("invalid route probabilities")
         if abs(sum(values) - 1) > 0.02 or probabilities[choice] < max(values) - 1e-6:
             raise ValueError("inconsistent route distribution")
-    conf = answer.get("confidence")
-    if (isinstance(conf, bool) or not isinstance(conf, (int, float))
-            or not math.isfinite(conf) or not 0 <= conf <= 1):
-        conf = None
-    model, effort = ROUTE_PAIRS[choice]
+    confidence = answer.get("confidence")
+    if (isinstance(confidence, bool) or not isinstance(confidence, (int, float))
+            or not math.isfinite(confidence) or not 0 <= confidence <= 1):
+        confidence = None
+    return choice, confidence, probabilities
+
+
+def main_decision_from_answers(answers):
+    effort, confidence, probabilities = _answer(answers, "main_effort", MAIN_EFFORTS)
     return {
-        "model": model, "effort": effort, "speed": "default", "gate": "apply",
-        "confidence": conf, "probabilities": probabilities,
+        "model": SOL, "effort": effort, "speed": "default", "gate": "main_decision",
+        "confidence": confidence, "probabilities": probabilities,
+        "chosen_probability": probabilities.get(effort) if probabilities else None,
+        "policy_version": POLICY_VERSION,
+    }
+
+
+def subagent_decision_from_answers(answers):
+    choice, confidence, probabilities = _answer(answers, "subagent_route", SUBAGENT_ROUTES)
+    model, effort = SUBAGENT_ROUTES[choice]
+    return {
+        "model": model, "effort": effort, "speed": "default", "gate": "subagent_decision",
+        "confidence": confidence, "probabilities": probabilities,
         "chosen_probability": probabilities.get(choice) if probabilities else None,
         "policy_version": POLICY_VERSION,
     }
+
+
+def decision_from_answers(answers):
+    """Compatibility entry point: validate a sub-agent route."""
+    return subagent_decision_from_answers(answers)
+
+
+def route(tier, depth, conf=None, step=None):
+    """Accept only routes exposed by the coordinator policy."""
+    valid = tier == SOL and depth in MAIN_EFFORTS
+    valid = valid or (tier, depth) in SUBAGENT_ROUTES.values()
+    if not valid:
+        raise ValueError("invalid model/effort route")
+    return tier, depth, "default", "apply"
