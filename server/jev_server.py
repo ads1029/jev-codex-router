@@ -65,11 +65,17 @@ import uuid
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from routing_policy import (ASTRA, EFFORTS, LUNA, MAIN_QUESTIONS, POLICY_VERSION,
-                            SOL, SUBAGENT_QUESTIONS, TERRA, TIERS,
-                            main_decision_from_answers, route,
-                            subagent_decision_from_answers)
+import routing_policy as policy
+from routing_policy import ASTRA, EFFORTS, LUNA, SOL, TERRA, TIERS
 from thread_state import ThreadState
+
+
+def __getattr__(name):
+    """Compatibility view for tests/local imports of reloadable policy fields."""
+    if name in {"POLICY_VERSION", "MAIN_QUESTIONS", "SUBAGENT_QUESTIONS",
+                "MAIN_EFFORTS", "SUBAGENT_ROUTES", "MAIN_MODEL"}:
+        return getattr(policy, name)
+    raise AttributeError(name)
 
 HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".codex", "codex-router")
@@ -109,6 +115,7 @@ TEST_CORPUS_PATH = os.path.join(REPO_ROOT, "poc", "tasks.json")
 TEST_SUITE_MAX_REPEATS = 3
 TEST_SUITE_MAX_BYTES = 32 * 1024
 _test_suite_lock = threading.Lock()
+_policy_update_lock = threading.Lock()
 
 
 # Generic ask surface (POST /ask): a thin typed pass-through to System One for
@@ -245,7 +252,7 @@ def caller_secret():
 
 def call_jev(key, state, questions=None, timeout=4.0):
     body = json.dumps({"model": MODEL, "state": state,
-                       "questions": SUBAGENT_QUESTIONS if questions is None else questions}).encode()
+                       "questions": policy.SUBAGENT_QUESTIONS if questions is None else questions}).encode()
     req = urllib.request.Request(
         API,
         data=body,
@@ -515,7 +522,7 @@ def resolve_route(identity, task, prev_assistant, signals, step, key=None, disab
         if (role == "main" and saved and identity["root_turn_id"] != "unknown"
                 and saved.get("root_turn_id") == identity["root_turn_id"]):
             return {
-                "model": SOL, "effort": saved["effort"],
+                "model": saved["model"], "effort": saved["effort"],
                 "speed": "default", "gate": "cached_main_turn",
                 "decision": None, "jev_usage": None, "jev_ms": None,
                 "parent_root_turn_id": None,
@@ -525,36 +532,39 @@ def resolve_route(identity, task, prev_assistant, signals, step, key=None, disab
         # decision merely because its payload is different.
         if role == "main" and saved and step.get("step_type") != "user_turn":
             return {
-                "model": SOL, "effort": saved["effort"],
+                "model": saved["model"], "effort": saved["effort"],
                 "speed": "default", "gate": "continued_main_turn",
                 "decision": None, "jev_usage": None, "jev_ms": None,
                 "parent_root_turn_id": None,
             }
 
-        fallback_effort = saved["effort"] if saved and role == "main" else "medium"
+        fallback_effort = (saved["effort"] if saved and role == "main"
+                           else policy.MAIN_DEFAULT_EFFORT)
+        sub_fallback = policy.SUBAGENT_ROUTES[policy.SUBAGENT_DEFAULT_ROUTE]
         decision = None
         usage = None
         elapsed = None
         gate = "disabled" if disabled else "no_key_or_task"
-        model = SOL
-        effort = fallback_effort
+        model, effort = ((policy.MAIN_MODEL, fallback_effort)
+                         if role == "main" else sub_fallback)
 
         if not disabled and key and (task or step.get("digest") or signals.get("has_image")):
             started = time.time()
             try:
                 if role == "main":
-                    result = call_jev_routed(key, base_state, MAIN_QUESTIONS)
-                    decision = main_decision_from_answers(result.get("answers"))
+                    result = call_jev_routed(key, base_state, policy.MAIN_QUESTIONS)
+                    decision = policy.main_decision_from_answers(result.get("answers"))
                 else:
-                    result = call_jev_routed(key, base_state, SUBAGENT_QUESTIONS)
-                    decision = subagent_decision_from_answers(result.get("answers"))
-                model, effort, _speed, _gate = route(
+                    result = call_jev_routed(key, base_state, policy.SUBAGENT_QUESTIONS)
+                    decision = policy.subagent_decision_from_answers(result.get("answers"))
+                model, effort, _speed, _gate = policy.route(
                     decision["model"], decision["effort"]
                 )
                 gate = decision["gate"]
                 usage = _jev_usage(result)
             except Exception as exc:
-                model, effort = SOL, fallback_effort if role == "main" else "medium"
+                model, effort = ((policy.MAIN_MODEL, fallback_effort)
+                                 if role == "main" else sub_fallback)
                 gate = f"jev_error:{type(exc).__name__}"
             elapsed = int((time.time() - started) * 1000)
 
@@ -625,6 +635,19 @@ def route_marker(model, effort):
     """
     short, glyph = route_label(model)
     return f" · {glyph} {short}" + (f":{effort}" if effort else "") + " · "
+
+
+def apply_effective_route(payload, model, effort):
+    """Overwrite Codex UI preferences with Jev's actual outbound route."""
+    payload["model"] = model
+    if effort:
+        reasoning = payload.get("reasoning")
+        reasoning = dict(reasoning) if isinstance(reasoning, dict) else {}
+        reasoning["effort"] = effort
+        payload["reasoning"] = reasoning
+    payload["service_tier"] = "default"
+    payload["stream"] = True
+    return payload
 
 
 DISPLAY_MODES = ("off", "per_turn", "per_message")
@@ -1134,7 +1157,19 @@ def load_test_corpus():
         if not isinstance(case.get("text"), str) or not case["text"].strip():
             raise ValueError(f"missing text for {case['id']}")
         expected = case.get("expect") or {}
-        route(expected.get("model"), expected.get("effort"))
+        if (expected.get("model"), expected.get("effort")) not in policy.SUPPORTED_PAIRS:
+            raise ValueError(f"unsupported expected route for {case['id']}")
+    return cases
+
+
+def exposed_test_cases():
+    """Return corpus cases annotated against the currently enabled policy."""
+    cases = load_test_corpus()
+    for case in cases:
+        expected = case["expect"]
+        case["expect_enabled"] = policy.expected_route_enabled(
+            case["role"], expected["model"], expected["effort"]
+        )
     return cases
 
 
@@ -1163,8 +1198,8 @@ def test_case_state(case):
 def run_test_case(case, key):
     """Run one gold case through Jev and return browser-safe diagnostics."""
     role = case["role"]
-    questions = MAIN_QUESTIONS if role == "main" else SUBAGENT_QUESTIONS
-    parser = main_decision_from_answers if role == "main" else subagent_decision_from_answers
+    questions = policy.MAIN_QUESTIONS if role == "main" else policy.SUBAGENT_QUESTIONS
+    parser = policy.main_decision_from_answers if role == "main" else policy.subagent_decision_from_answers
     started = time.perf_counter()
     answer = call_jev_routed(key, test_case_state(case), questions, timeout=ASK_TIMEOUT)
     decision = parser(answer.get("answers"))
@@ -1240,7 +1275,7 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(repeats, bool) or not isinstance(repeats, int) or not 1 <= repeats <= TEST_SUITE_MAX_REPEATS:
             return self._json(400, {"error": {"message": "repeats must be an integer from 1 to 3"}})
         try:
-            cases = load_test_corpus()
+            cases = exposed_test_cases()
         except (OSError, ValueError) as exc:
             return self._json(500, {"error": {"message": f"invalid test corpus: {exc}"}})
         requested = body.get("ids")
@@ -1254,6 +1289,10 @@ class Handler(BaseHTTPRequestHandler):
             if unknown:
                 return self._json(400, {"error": {"message": f"unknown test ids: {', '.join(sorted(unknown))}"}})
             cases = [case for case in cases if case["id"] in requested_set]
+        disabled = [case["id"] for case in cases if not case["expect_enabled"]]
+        if disabled:
+            return self._json(400, {"error": {"message":
+                f"test ids disabled by current policy: {', '.join(sorted(disabled))}"}})
         key = load_key()
         if not key:
             return self._json(503, {"error": {"message": "TYPESAFE_API_KEY is not configured"}})
@@ -1276,7 +1315,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             emit({"type": "start", "total": total, "cases": len(cases), "repeats": repeats,
-                  "policy_version": POLICY_VERSION})
+                  "policy_version": policy.POLICY_VERSION})
             for repeat in range(1, repeats + 1):
                 for case in cases:
                     try:
@@ -1341,10 +1380,13 @@ class Handler(BaseHTTPRequestHandler):
             self._asset("app.js")
         elif path == "/test-suite/api/cases":
             try:
-                cases = load_test_corpus()
+                cases = exposed_test_cases()
             except (OSError, ValueError) as exc:
                 return self._json(500, {"error": {"message": f"invalid test corpus: {exc}"}})
-            self._json(200, {"policy_version": POLICY_VERSION, "cases": cases})
+            self._json(200, {"policy_version": policy.POLICY_VERSION,
+                             "policy_revision": policy.policy_revision(), "cases": cases})
+        elif path == "/test-suite/api/policy":
+            self._json(200, policy.policy_payload())
         elif path in ("/v1/models", "/models"):
             self._json(200, {
                 "object": "list",
@@ -1358,7 +1400,9 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif path in ("/health", ""):
             self._json(200, {"ok": True, "service": "jev-router", "version": VERSION,
-                             "policy_version": POLICY_VERSION})
+                             "policy_version": policy.POLICY_VERSION,
+                             "policy_revision": policy.policy_revision(),
+                             "policy_source": policy.policy_payload()["source"]})
         else:
             self._json(404, {"error": {"message": "not found"}})
 
@@ -1372,6 +1416,31 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(502, {"error": {"message": f"jev-router: {exc}"}})
             except Exception:
                 pass
+
+    def do_PUT(self):
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path != "/test-suite/api/policy":
+            return self._json(404, {"error": {"message": "not found"}})
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 32768:
+            return self._json(413, {"error": {"message": "policy request too large"}})
+        try:
+            body = json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8"))
+        except ValueError:
+            return self._json(400, {"error": {"message": "invalid json"}})
+        if not isinstance(body, dict) or not isinstance(body.get("config"), dict):
+            return self._json(400, {"error": {"message": "config object expected"}})
+        if _test_suite_lock.locked():
+            return self._json(409, {"error": {"message": "cannot change policy during an active test run"}})
+        expected = body.get("expected_revision")
+        with _policy_update_lock:
+            if expected != policy.policy_revision():
+                return self._json(409, {"error": {"message": "policy changed; reload before saving"}})
+            try:
+                policy.save_policy(body["config"])
+            except (OSError, ValueError) as exc:
+                return self._json(400, {"error": {"message": f"invalid policy: {exc}"[:300]}})
+        self._json(200, policy.policy_payload())
 
     def _post(self):
         path = self.path.split("?", 1)[0]
@@ -1469,20 +1538,8 @@ class Handler(BaseHTTPRequestHandler):
                 identity["thread_id"], identity["root_turn_id"]
             ))
 
-        def apply_route(payload, model, effort):
-            payload["model"] = model
-            if effort:
-                reasoning = payload.get("reasoning")
-                reasoning = dict(reasoning) if isinstance(reasoning, dict) else {}
-                reasoning["effort"] = effort
-                payload["reasoning"] = reasoning
-            # Explicitly override any Fast preference inherited from the client,
-            # including kill-switch, shadow, and retried fallback requests.
-            payload["service_tier"] = "default"
-            payload["stream"] = True  # the local caller edge requires streaming
-            return payload
-
-        apply_route(payload, model, effort)
+        # Explicitly override UI effort/Fast preferences before native forwarding.
+        apply_effective_route(payload, model, effort)
 
         out_path = path if path.startswith("/v1") else "/v1" + path
         self._attempts = []
@@ -1509,7 +1566,7 @@ class Handler(BaseHTTPRequestHandler):
 
         log_line({
             "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "policy_version": POLICY_VERSION,
+            "policy_version": policy.POLICY_VERSION,
             "route_probabilities": decision["probabilities"] if decision else None,
             "chosen_probability": decision["chosen_probability"] if decision else None,
             "jev_usage": jev_usage,

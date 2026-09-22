@@ -44,6 +44,30 @@
           </div>
         </section>
 
+        <section class="policy-editor" aria-labelledby="policyHeading">
+          <div class="section-heading">
+            <div>
+              <p class="section-index">02 / POLICY CONFIG</p>
+              <h2 id="policyHeading">独立路由配置</h2>
+            </div>
+            <div class="policy-actions">
+              <span id="policySource">读取中</span>
+              <button class="save-policy" id="savePolicy" type="button">VALIDATE + SAVE</button>
+            </div>
+          </div>
+          <div class="policy-layout">
+            <div class="policy-note">
+              <strong>Codex 的“选择强度”不会覆盖 Jev。</strong>
+              <p>Jev 会在转发前重新写入实际 Main/Sub-Agent model 与 effort。配置变更只影响新的 Main root turn 和新 Sub-Agent；已锁定任务保持原路线。</p>
+              <p class="policy-status" id="policyStatus">正在载入配置…</p>
+            </div>
+            <label class="json-field" for="policyJson">
+              <span>JEV ROUTING POLICY · JSON</span>
+              <textarea id="policyJson" spellcheck="false" aria-describedby="policyStatus"></textarea>
+            </label>
+          </div>
+        </section>
+
         <section class="progress-rail" aria-live="polite">
           <div class="progress-meta">
             <span id="progressText">等待运行</span>
@@ -78,7 +102,7 @@
         <section class="route-map" aria-labelledby="routeHeading">
           <div class="section-heading">
             <div>
-              <p class="section-index">02 / ROUTE MAP</p>
+              <p class="section-index">03 / ROUTE MAP</p>
               <h2 id="routeHeading">路由命中分布</h2>
             </div>
             <p class="map-note">条带长度表示已观测次数；橙色刻度表示误判。</p>
@@ -89,7 +113,7 @@
         <section class="case-ledger" aria-labelledby="ledgerHeading">
           <div class="section-heading ledger-heading">
             <div>
-              <p class="section-index">03 / CASE LEDGER</p>
+              <p class="section-index">04 / CASE LEDGER</p>
               <h2 id="ledgerHeading">逐条判定</h2>
             </div>
             <div class="filters" role="group" aria-label="筛选测试结果">

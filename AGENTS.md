@@ -10,8 +10,8 @@
 
 ## Required contract
 
-- Main thread is always `gpt-5.6-sol`; Jev selects `low|medium|high|xhigh` once per `root_turn_id`.
-- Sub-Agents lock on first request to one of: Luna high/xhigh, Terra medium, Sol medium/high, Astra low/medium.
+- Main thread is always `gpt-5.6-sol`; its enabled subset of `low|medium|high|xhigh` comes from the validated routing policy and Jev selects once per `root_turn_id`.
+- Sub-Agents lock on first request to an enabled routing-policy template within: Luna high/xhigh, Terra medium, Sol medium/high, Astra low/medium.
 - Astra is an escalation Sub-Agent only. Jev routes an already-created Sub-Agent; it never creates one.
 - Existing routes never change on Jev error or native quota failure. No external model fallback.
 - TypeSafe key is read only from mode-0600 `~/.jev.env`.

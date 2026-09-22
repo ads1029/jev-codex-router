@@ -204,6 +204,15 @@ class CoordinatorState(unittest.TestCase):
 
 
 class NativeFailurePolicy(unittest.TestCase):
+    def test_jev_route_overrides_codex_ui_reasoning_strength(self):
+        payload = {"model": "jev/auto", "reasoning": {"effort": "max"},
+                   "service_tier": "fast", "stream": False}
+        jev.apply_effective_route(payload, jev.SOL, "low")
+        self.assertEqual(payload["model"], jev.SOL)
+        self.assertEqual(payload["reasoning"]["effort"], "low")
+        self.assertEqual(payload["service_tier"], "default")
+        self.assertTrue(payload["stream"])
+
     def test_no_external_models_are_routing_targets(self):
         source = Path(jev.__file__).read_text(encoding="utf-8")
         self.assertNotIn("opencode-go/", source)

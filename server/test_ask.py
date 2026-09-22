@@ -2,9 +2,12 @@
 
     python3 -m unittest discover -s server -p "test_*.py"
 """
+import copy
 import json
+import os
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -245,6 +248,35 @@ class AskEndpointTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(payload["policy_version"], jev_server.POLICY_VERSION)
         self.assertTrue(any(case["id"] == "M-L1" for case in payload["cases"]))
+
+    def test_dashboard_exposes_and_atomically_updates_policy(self):
+        original = jev_server.policy.policy_document()
+        try:
+            with tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.object(jev_server.policy, "POLICY_PATH",
+                                   os.path.join(tmp, "policy.json")):
+                url = f"http://127.0.0.1:{self.port}/test-suite/api/policy"
+                with urllib.request.urlopen(url, timeout=10) as response:
+                    current = json.loads(response.read())
+                changed = copy.deepcopy(current["config"])
+                changed["version"] = "dashboard-test"
+                changed["main"]["efforts"].pop("xhigh")
+                request = urllib.request.Request(
+                    url,
+                    data=json.dumps({"expected_revision": current["revision"],
+                                     "config": changed}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                )
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    updated = json.loads(response.read())
+                self.assertEqual(updated["config"]["version"], "dashboard-test")
+                self.assertEqual(jev_server.policy.MAIN_EFFORTS,
+                                 ("low", "medium", "high"))
+                self.assertEqual(oct(os.stat(jev_server.policy.POLICY_PATH).st_mode & 0o777),
+                                 "0o600")
+        finally:
+            jev_server.policy.apply_policy(original)
 
     def test_dashboard_streams_one_real_policy_decision_shape(self):
         answer = {"answers": {"main_effort": {"choice": "low", "confidence": 0.9}}}

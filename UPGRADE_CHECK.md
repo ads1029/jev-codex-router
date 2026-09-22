@@ -27,7 +27,7 @@ Codex Desktop 或 Codex Router 更新后，在本仓库执行一个命令：
 3. Generic provider `jev` 必须启用，并严格指向 `http://127.0.0.1:<JEV_ROUTER_PORT>/v1`（默认端口 4321），adapter 为 `openai-responses`。
 4. `jev/auto` 同时存在于合并目录、模型选择器 visible 列表和 Router 默认模型中。
 5. Jev 与 Codex Router 服务均为 running，健康响应为 `ok=true`，Router 没有 degraded 项。
-6. 展示模式为 `per_turn`，模式文件与 `~/.jev.env` 权限均为 `0600`。
+6. 展示模式为 `per_turn`；模式文件、`~/.jev.env` 以及存在时的独立路由配置权限均为 `0600`，health 必须返回 policy version 与 revision。
 7. 全部 Python 单元测试、dry semantic corpus 和 `model-router codex doctor` 退出码均为 `0`。
 8. 真实 Codex 临时任务退出码为 `0`，最终文本同时包含合法的 `Jev route · Main · Sol <effort>` 标题和 `JEV_UPGRADE_OK`。
 
@@ -50,7 +50,7 @@ Doctor 输出中的 `WARN` 在 doctor 自身退出码为 `0` 时不构成失败�
 
 ## 备份与日志安全
 
-第一次修改前，脚本会在 `~/.codex/codex-router/backups/post-upgrade-<timestamp>-<pid>/` 建立权限受限的备份，包含用户级 Codex 配置、AGENTS、用户维护的 provider/model/picker/default 状态及 Jev launchd plist，并生成 `MANIFEST.sha256`。生成的 `litellm.yaml` 和 managed TOML 不作为恢复源。
+第一次修改前，脚本会在 `~/.codex/codex-router/backups/post-upgrade-<timestamp>-<pid>/` 建立权限受限的备份，包含用户级 Codex 配置、AGENTS、用户维护的 provider/model/picker/default 状态、独立 Jev 路由策略及 Jev launchd plist，并生成 `MANIFEST.sha256`。生成的 `litellm.yaml` 和 managed TOML 不作为恢复源。
 
 脚本只在终端输出步骤名、退出码和白名单化状态，不回显 Router、doctor 或 Codex 原始诊断流，避免未来版本把 secret 带入终端或 CI 日志。失败时保留脚本自身的 `[FAIL]` 检查名；备份路径会显示在 `[PASS] backup created` 中。
 

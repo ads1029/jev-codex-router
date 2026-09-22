@@ -1,14 +1,4 @@
-const ROUTES = [
-  ["gpt-5.6-sol", "low", "SOL / LOW"],
-  ["gpt-5.6-sol", "medium", "SOL / MEDIUM"],
-  ["gpt-5.6-sol", "high", "SOL / HIGH"],
-  ["gpt-5.6-sol", "xhigh", "SOL / XHIGH"],
-  ["gpt-5.6-luna", "high", "LUNA / HIGH"],
-  ["gpt-5.6-luna", "xhigh", "LUNA / XHIGH"],
-  ["gpt-5.6-terra", "medium", "TERRA / MEDIUM"],
-  ["gpt-6-astra", "low", "ASTRA / LOW"],
-  ["gpt-6-astra", "medium", "ASTRA / MEDIUM"],
-];
+let ROUTES = [];
 
 const state = {
   cases: [],
@@ -17,6 +7,8 @@ const state = {
   total: 0,
   complete: 0,
   filter: "all",
+  policy: null,
+  policyRevision: null,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -26,7 +18,17 @@ const els = {
   progressCount: $("#progressCount"), progressBar: $("#progressBar"), accuracy: $("#accuracyMetric"),
   passes: $("#passesMetric"), latency: $("#latencyMetric"), unstable: $("#unstableMetric"),
   routeGrid: $("#routeGrid"), rows: $("#caseRows"), empty: $("#emptyState"),
+  policyJson: $("#policyJson"), policySource: $("#policySource"),
+  policyStatus: $("#policyStatus"), savePolicy: $("#savePolicy"),
 };
+
+function policyRoutes(config) {
+  const main = Object.keys(config.main.efforts).map((effort) => [config.main.model, effort]);
+  const children = Object.values(config.subagents.routes).map((route) => [route.model, route.effort]);
+  const unique = new Map([...main, ...children].map(([model, effort]) => [`${model}@${effort}`, [model, effort]]));
+  return [...unique.values()].map(([model, effort]) => [model, effort,
+    `${model.replace("gpt-5.6-", "").replace("gpt-6-", "").toUpperCase()} / ${effort.toUpperCase()}`]);
+}
 
 function routeKey(route) {
   return route ? `${route.model}@${route.effort}` : "—";
@@ -104,12 +106,12 @@ function renderRows() {
     const results = caseResults(testCase.id);
     const latest = results[results.length - 1];
     const passes = results.filter((result) => result.pass).length;
-    const status = !latest ? "pending" : latest.pass ? "pass" : "fail";
+    const status = !testCase.expect_enabled ? "disabled" : !latest ? "pending" : latest.pass ? "pass" : "fail";
     const confidence = Number.isFinite(latest?.confidence) ? latest.confidence : null;
     const stability = !results.length ? "—" : `${passes}/${results.length}${isUnstable(results) ? " · SHIFT" : ""}`;
-    const observed = latest?.error ? latest.error : shortRoute(latest?.observed);
+    const observed = !testCase.expect_enabled ? "POLICY DISABLED" : latest?.error ? latest.error : shortRoute(latest?.observed);
     return `<tr data-role="${testCase.role}">
-      <td><span class="status-mark ${status}" title="${status}">${status === "pass" ? "✓" : status === "fail" ? "×" : "·"}</span></td>
+      <td><span class="status-mark ${status}" title="${status}">${status === "pass" ? "✓" : status === "fail" ? "×" : status === "disabled" ? "–" : "·"}</span></td>
       <td><span class="case-title">${escapeHtml(testCase.text)}</span><span class="case-meta">${escapeHtml(testCase.id)} · ${escapeHtml(testCase.role.toUpperCase())} · ${escapeHtml(testCase.principle)}</span></td>
       <td><span class="route-code">${shortRoute(testCase.expect)}</span></td>
       <td><span class="route-code ${latest && !latest.pass ? "mismatch" : ""}">${escapeHtml(observed)}</span></td>
@@ -162,6 +164,49 @@ async function loadCases() {
   }
 }
 
+async function loadPolicy() {
+  const response = await fetch("/test-suite/api/policy", { cache: "no-store" });
+  if (!response.ok) throw new Error(await readError(response));
+  const data = await response.json();
+  state.policy = data.config;
+  state.policyRevision = data.revision;
+  ROUTES = policyRoutes(data.config);
+  els.policyJson.value = JSON.stringify(data.config, null, 2);
+  els.policySource.textContent = `${data.source} · ${data.revision.slice(0, 15)}…`;
+  els.policyStatus.textContent = `已载入 ${ROUTES.length} 条候选路线。保存会自动备份并热加载。`;
+  els.policyStatus.classList.remove("error");
+  renderRouteMap();
+}
+
+async function savePolicy() {
+  els.savePolicy.disabled = true;
+  els.policyStatus.classList.remove("error");
+  els.policyStatus.textContent = "正在校验并保存…";
+  try {
+    const config = JSON.parse(els.policyJson.value);
+    const response = await fetch("/test-suite/api/policy", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expected_revision: state.policyRevision, config }),
+    });
+    if (!response.ok) throw new Error(await readError(response));
+    const data = await response.json();
+    state.policy = data.config;
+    state.policyRevision = data.revision;
+    ROUTES = policyRoutes(data.config);
+    els.policyJson.value = JSON.stringify(data.config, null, 2);
+    els.policySource.textContent = `${data.source} · ${data.revision.slice(0, 15)}…`;
+    els.policyStatus.textContent = "保存成功。新 Main root turn 与新 Sub-Agent 将使用新策略；已锁定任务不变。";
+    renderRouteMap();
+    await loadCases();
+  } catch (error) {
+    els.policyStatus.textContent = `保存失败：${error.message}`;
+    els.policyStatus.classList.add("error");
+  } finally {
+    els.savePolicy.disabled = false;
+  }
+}
+
 async function readError(response) {
   try {
     const data = await response.json();
@@ -189,7 +234,8 @@ function acceptEvent(event) {
 }
 
 async function runSuite() {
-  if (state.running || !state.cases.length) return;
+  const enabledIds = state.cases.filter((item) => item.expect_enabled).map((item) => item.id);
+  if (state.running || !enabledIds.length) return;
   state.results.clear();
   state.total = 0;
   state.complete = 0;
@@ -201,7 +247,7 @@ async function runSuite() {
     const response = await fetch("/test-suite/api/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ repeats: Number(els.repeats.value) }),
+      body: JSON.stringify({ repeats: Number(els.repeats.value), ids: enabledIds }),
     });
     if (!response.ok) throw new Error(await readError(response));
     if (!response.body) throw new Error("浏览器不支持流式响应");
@@ -226,6 +272,7 @@ async function runSuite() {
 }
 
 els.runButton.addEventListener("click", runSuite);
+els.savePolicy.addEventListener("click", savePolicy);
 document.querySelectorAll(".filter").forEach((button) => {
   button.addEventListener("click", () => {
     document.querySelectorAll(".filter").forEach((item) => item.classList.remove("active"));
@@ -235,4 +282,9 @@ document.querySelectorAll(".filter").forEach((button) => {
   });
 });
 
-loadCases();
+Promise.all([loadPolicy(), loadCases()]).catch((error) => {
+  els.serviceLabel.textContent = "服务不可用";
+  els.statusLight.classList.add("error");
+  els.policyStatus.textContent = `初始化失败：${error.message}`;
+  els.policyStatus.classList.add("error");
+});

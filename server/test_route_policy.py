@@ -1,7 +1,11 @@
 """Contracts for the Sol coordinator and seven locked sub-agent routes."""
 import copy
+import json
+import os
+import tempfile
 import unittest
 
+import routing_policy as policy
 from routing_policy import (
     ASTRA, LUNA, MAIN_EFFORTS, SOL, SUBAGENT_ROUTES, TERRA,
     main_decision_from_answers, route, subagent_decision_from_answers,
@@ -58,6 +62,65 @@ class SubagentPolicy(unittest.TestCase):
         broken["subagent_route"]["probabilities"] = {"sol:medium": 1.0}
         with self.assertRaises(ValueError):
             subagent_decision_from_answers(broken)
+
+
+class EditablePolicy(unittest.TestCase):
+    def setUp(self):
+        self.original = policy.policy_document()
+
+    def tearDown(self):
+        policy.apply_policy(self.original)
+
+    def test_policy_round_trip_is_atomic_and_reloadable(self):
+        changed = copy.deepcopy(self.original)
+        changed["version"] = "test-policy"
+        changed["main"]["efforts"].pop("xhigh")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "policy.json")
+            saved = policy.save_policy(changed, path)
+            self.assertEqual(saved["version"], "test-policy")
+            self.assertEqual(policy.MAIN_EFFORTS, ("low", "medium", "high"))
+            with open(path, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle), changed)
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+
+    def test_policy_rejects_unsupported_or_duplicate_routes(self):
+        bad = copy.deepcopy(self.original)
+        bad["subagents"]["routes"]["astra:high"] = {
+            "model": ASTRA, "effort": "high", "description": "invalid"
+        }
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            policy.validate_policy(bad)
+        duplicate = copy.deepcopy(self.original)
+        duplicate["subagents"]["routes"]["other:medium"] = {
+            "model": SOL, "effort": "medium", "description": "duplicate"
+        }
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            policy.validate_policy(duplicate)
+        wrong_role = copy.deepcopy(self.original)
+        wrong_role["subagents"]["routes"]["sol:low"] = {
+            "model": SOL, "effort": "low", "description": "main-only effort"
+        }
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            policy.validate_policy(wrong_role)
+
+    def test_main_model_and_max_remain_hard_blocked(self):
+        bad_model = copy.deepcopy(self.original)
+        bad_model["main"]["model"] = ASTRA
+        with self.assertRaisesRegex(ValueError, "must remain"):
+            policy.validate_policy(bad_model)
+        bad_effort = copy.deepcopy(self.original)
+        bad_effort["main"]["efforts"]["max"] = "too much"
+        with self.assertRaisesRegex(ValueError, "capability"):
+            policy.validate_policy(bad_effort)
+
+    def test_expected_route_enabled_respects_role_and_active_subset(self):
+        self.assertTrue(policy.expected_route_enabled("main", SOL, "low"))
+        self.assertFalse(policy.expected_route_enabled("subagent", SOL, "low"))
+        changed = copy.deepcopy(self.original)
+        changed["main"]["efforts"].pop("low")
+        policy.apply_policy(changed)
+        self.assertFalse(policy.expected_route_enabled("main", SOL, "low"))
 
 
 if __name__ == "__main__":

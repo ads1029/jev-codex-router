@@ -153,6 +153,7 @@ if (umask 077; mkdir -p "$BACKUP_DIR"); then
       "$HOME/.codex/codex-router/generic-providers.json" \
       "$HOME/.codex/codex-router/model-picker.json" \
       "$HOME/.codex/codex-router/codex-default-model.json" \
+      "$HOME/.codex/codex-router/jev-routing-policy.json" \
       "$HOME/Library/LaunchAgents/com.minjiehuang.jev-router.plist"; do
     if [ -f "$source" ]; then
       cp -p "$source" "$BACKUP_DIR/$(basename "$source")"
@@ -213,6 +214,7 @@ base = pathlib.Path(sys.argv[1])
 with urllib.request.urlopen(sys.argv[2], timeout=5) as response:
     body = json.load(response)
 assert body.get("ok") is True and body.get("service") == "jev-router"
+assert body.get("policy_version") and body.get("policy_revision", "").startswith("sha256:")
 catalog = json.loads((base / "merged-models.json").read_text())
 picker = json.loads((base / "model-picker.json").read_text())
 default = json.loads((base / "codex-default-model.json").read_text())
@@ -223,9 +225,14 @@ assert "jev/auto" in json.dumps(default)
 mode = base / "jev-router.signature"
 assert mode.read_text().strip() == "per_turn"
 assert (mode.stat().st_mode & 0o777) == 0o600
+policy = base / "jev-routing-policy.json"
+if policy.exists():
+    assert (policy.stat().st_mode & 0o777) == 0o600
+    config = json.loads(policy.read_text())
+    assert config["main"]["model"] == "gpt-5.6-sol"
 PY
 then
-  pass "health, catalog, picker, default, display mode, and permissions"
+  pass "health, policy, catalog, picker, default, display mode, and permissions"
 else
   fail "health/catalog/picker/default/display contract"
 fi

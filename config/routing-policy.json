@@ -1,0 +1,53 @@
+{
+  "version": "coordinator-v2",
+  "main": {
+    "model": "gpt-5.6-sol",
+    "default_effort": "medium",
+    "efforts": {
+      "low": "Settled path: execute, summarize, delegate, format or confirm; no new strategy.",
+      "medium": "Routine judgment, a small plan, or ordinary code analysis.",
+      "high": "Multi-step planning, difficult debugging, edge cases, or strict verification.",
+      "xhigh": "High-risk or cross-system work with competing strategies and extended reasoning."
+    }
+  },
+  "subagents": {
+    "default_route": "sol:medium",
+    "routes": {
+      "luna:high": {
+        "model": "gpt-5.6-luna",
+        "effort": "high",
+        "description": "Narrow work requiring careful reasoning, checking, or synthesis."
+      },
+      "luna:xhigh": {
+        "model": "gpt-5.6-luna",
+        "effort": "xhigh",
+        "description": "Bounded but reasoning-deep work that does not need a stronger model."
+      },
+      "terra:medium": {
+        "model": "gpt-5.6-terra",
+        "effort": "medium",
+        "description": "Repository exploration, reading, routine implementation, or parallel investigation."
+      },
+      "sol:medium": {
+        "model": "gpt-5.6-sol",
+        "effort": "medium",
+        "description": "Multi-step implementation or autonomous judgment."
+      },
+      "sol:high": {
+        "model": "gpt-5.6-sol",
+        "effort": "high",
+        "description": "Complex debugging, strict verification, or security review."
+      },
+      "astra:low": {
+        "model": "gpt-6-astra",
+        "effort": "low",
+        "description": "Focused escalation or independent check with a settled diagnostic path."
+      },
+      "astra:medium": {
+        "model": "gpt-6-astra",
+        "effort": "medium",
+        "description": "Escalation only: stalled diagnosis, architecture decision, contradictory evidence, high-risk review, or an independent second opinion."
+      }
+    }
+  }
+}

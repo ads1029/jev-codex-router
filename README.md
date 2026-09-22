@@ -51,6 +51,18 @@ Delegation · Terra medium ×2 · Astra medium
 
 显示模式由 `~/.codex/codex-router/jev-router.signature` 的内容控制：`off`、`per_turn` 或兼容旧行为的 `per_message`。标题和委派摘要在历史重新分类或转发前会被剥离；结构化 JSON、后台调用和 compaction 只写日志，不修改正文。日志中的 `model/effort` 表示 Router 实际发给上游的请求，`response_model` 仅在上游明确报告时记录。
 
+### 可编辑路由配置
+
+内置默认值位于 [`config/routing-policy.json`](config/routing-policy.json)。在 `http://127.0.0.1:4321/test-suite` 保存后，会原子写入权限为 `0600` 的用户配置：
+
+```text
+~/.codex/codex-router/jev-routing-policy.json
+```
+
+用户配置优先于仓库默认值，保存时自动生成同目录备份并立即热加载。Main 模型仍硬锁为 `gpt-5.6-sol`；可编辑 Main efforts、Sub-Agent 候选模板与职责描述，但只允许代码内分角色白名单认可的原生组合：Main 为 Sol `low|medium|high|xhigh`，Sub-Agent 为 Luna `high|xhigh`、Terra `medium`、Sol `medium|high`、Astra `low|medium`。变更仅影响新的 Main root turn 和新 Sub-Agent，已有锁定任务不变。
+
+Codex 界面的“选择强度”只是进入 Jev Router 前的客户端偏好。Jev 做出决策后会覆盖请求的 `model`、`reasoning.effort` 和 Fast tier，因此它不会映射为 Sol 的实际强度；真实值以回答中的 `Jev route` 标题和结构化日志为准。
+
 ## 架构
 
 ```text
