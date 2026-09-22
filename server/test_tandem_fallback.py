@@ -1,346 +1,212 @@
-"""End-to-end check of the Codex-dry handoff, with the caller edge mocked.
-
-test_jev_server holds the rules; this holds the wiring. A tandem call that comes
-back retryable must be tried once on the sibling model, and when both refuse the
-caller must still receive the refusal instead of a request that is never
-answered -- the shape a live session hung on after the handoff on 18 September
-2026. The edge is mocked, so the test needs neither opencode Go nor an exhausted
-chat quota.
-"""
+"""Coordinator state, identity, locking, and strict native-failure behavior."""
 import json
 import os
+from pathlib import Path
+import sqlite3
 import tempfile
 import threading
-import time
 import unittest
-import urllib.error
-import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 import jev_server as jev
-
-COMPLETED = (
-    b'event: response.completed\n'
-    b'data: {"type":"response.completed","response":{"id":"resp_mock","output":[],"status":"completed"}}\n\n'
-)
-
-# What the caller edge answers a relayed turn with: the stream opened on one id,
-# and the terminal event repeats it under a fresh encoding. The Responses
-# transform in front of the router refuses that pair, so the relay has to hand it
-# one id or the whole turn arrives as an error.
-MISMATCHED = (
-    b'data: {"type":"response.created","response":{"id":"resp_created"}}\n\n'
-    b'data: {"type":"response.output_text.delta","delta":"OK"}\n\n'
-    b'data: {"type":"response.completed","response":{"id":"resp_re-encoded","output":[]}}\n\n'
-    b'data: [DONE]\n\n'
-)
+from thread_state import ThreadState
 
 
-class Edge(BaseHTTPRequestHandler):
-    """Stands in for the router's local caller edge."""
-
-    attempts = []
-    payloads = []
-    refuse = ()
-    body = COMPLETED
-    reset_at = 0
-
-    def log_message(self, *args):
-        pass
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length) or b"{}")
-        type(self).payloads.append(body)
-        model = body.get("model")
-        type(self).attempts.append((model, (body.get("reasoning") or {}).get("effort")))
-        if model in type(self).refuse:
-            # The shape the edge answers an exhausted allowance with: a JSON error
-            # whose text matches the quota detector, and no content type that
-            # would make the relay treat it as a stream.
-            data = json.dumps({"error": {"message": "rate limit reached for this model"}}).encode()
-            self.send_response(429)
-            self.send_header("Content-Type", "application/json")
-            if type(self).reset_at:
-                self.send_header("x-codex-primary-reset-at", str(int(type(self).reset_at)))
-        else:
-            data = type(self).body
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+USER_STEP = {"step_type": "user_turn", "digest": "", "errored": False}
+TOOL_STEP = {"step_type": "tool_step", "digest": "tests passed", "errored": False}
+SIGNALS = {"has_image": False, "n_items": 1}
 
 
-class TandemHandoff(unittest.TestCase):
+class Identity(unittest.TestCase):
+    def test_codex_metadata_defines_task_and_root_turn(self):
+        headers = {"x-codex-turn-metadata": json.dumps({
+            "thread_id": "main-1", "root_turn_id": "turn-2"
+        })}
+        self.assertEqual(jev.request_identity(headers, {})["kind"], "main")
+        self.assertEqual(jev.request_identity(headers, {})["thread_id"], "main-1")
+        self.assertEqual(jev.request_identity(headers, {})["root_turn_id"], "turn-2")
+
+    def test_subagent_header_and_parent_are_retained(self):
+        headers = {"thread-id": "child", "x-openai-subagent": "worker",
+                   "x-codex-parent-thread-id": "parent"}
+        identity = jev.request_identity(headers, {})
+        self.assertEqual(identity["kind"], "subagent")
+        self.assertEqual(identity["parent_thread_id"], "parent")
+
+    def test_header_forwarding_is_allowlisted(self):
+        result = jev.forward_headers({
+            "Authorization": "secret", "thread-id": "t", "session-id": "s",
+            "x-client-request-id": "r", "x-codex-new-field": "yes",
+            "x-openai-subagent": "worker", "X-Unrelated": "no",
+        })
+        self.assertNotIn("Authorization", result)
+        self.assertNotIn("X-Unrelated", result)
+        self.assertEqual(result["x-codex-new-field"], "yes")
+
+
+class CoordinatorState(unittest.TestCase):
     def setUp(self):
-        Edge.attempts = []
-        Edge.payloads = []
-        Edge.refuse = ()
-        Edge.body = COMPLETED
-        Edge.reset_at = 0
-        # Tests must not read the installed sentinels, write the live decision
-        # log, or depend on the user's current fallback model configuration.
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        for name in ("OFF_PATH", "SHADOW_PATH", "DEBUG_PATH", "SIGNATURE_PATH",
-                     "LOG_PATH", "DRY_STATE_PATH", "DRY_MANUAL_PATH"):
-            self.enterContext(mock.patch.object(jev, name, os.path.join(tmp, name)))
-        self.enterContext(mock.patch.object(jev, "STATE", tmp))
-        self.enterContext(mock.patch.object(jev, "GO_STANDARD", "fixture/standard"))
-        self.enterContext(mock.patch.object(jev, "GO_FRONTIER", "fixture/frontier"))
-        self.enterContext(mock.patch.object(jev, "GO_TANDEM",
-                                          ("fixture/standard", "fixture/frontier")))
-        self.logged = threading.Event()
-        original_log = jev.log_line
-
-        def record(entry):
-            original_log(entry)
-            self.logged.set()
-
-        self.enterContext(mock.patch.object(jev, "log_line", side_effect=record))
-        self.edge = ThreadingHTTPServer(("127.0.0.1", 0), Edge)
-        threading.Thread(target=self.edge.serve_forever, daemon=True).start()
-        # Keep the decision local: no Jev call (so no API key), dry mode on.
-        self.saved = (jev.ROUTER, jev.caller_secret, jev.load_key, jev.native_dry)
-        jev.ROUTER = ("127.0.0.1", self.edge.server_address[1])
-        jev.caller_secret = lambda: "test-caller-secret"
-        jev.load_key = lambda: ""
-        jev.native_dry = lambda: "manual"
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), jev.Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = ThreadState(os.path.join(self.tmp.name, "routes.sqlite3"))
+        self.patch = mock.patch.object(jev, "_thread_state", self.state)
+        self.patch.start()
 
     def tearDown(self):
-        (jev.ROUTER, jev.caller_secret, jev.load_key, jev.native_dry) = self.saved
-        for server in (self.server, self.edge):
-            server.shutdown()
-            server.server_close()
+        self.patch.stop()
+        self.tmp.cleanup()
 
-    def call(self, stream=False, **overrides):
-        self.logged.clear()
-        payload = {
-            "model": "auto",
-            "stream": stream,
-            "input": [{
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": "say OK"}],
-            }],
-        }
-        payload.update(overrides)
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.server.server_address[1]}/v1/responses",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                result = response.status, response.read()
-        except urllib.error.HTTPError as error:
-            body = error.read()
-            error.close()
-            result = error.code, body
-        self.assertTrue(self.logged.wait(2), "wait for post-response state and telemetry")
-        return result
+    @staticmethod
+    def identity(thread="main", turn="turn-1", kind="main", parent=None):
+        return {"thread_id": thread, "root_turn_id": turn, "kind": kind,
+                "parent_thread_id": parent, "subagent_type": "worker" if kind == "subagent" else None}
 
-    def test_a_refused_tandem_call_is_retried_on_the_sibling(self):
-        Edge.refuse = (jev.GO_FRONTIER,)
-        status, body = self.call(service_tier="priority")
-        self.assertEqual(status, 200, body)
-        self.assertEqual(
-            [model for model, _effort in Edge.attempts],
-            [jev.GO_FRONTIER, jev.GO_STANDARD],
-        )
-        # The depth survives the switch, and both attempts carry a rung the Go
-        # models declare.
-        self.assertEqual({effort for _model, effort in Edge.attempts}, {"high"})
-        self.assertEqual([p["service_tier"] for p in Edge.payloads],
-                         ["default", "default"])
+    def test_main_decides_once_per_root_turn_and_keeps_sol(self):
+        first = {"answers": {"main_effort": {"choice": "high", "confidence": 0.9}}}
+        with mock.patch.object(jev, "call_jev_routed", return_value=first) as judge:
+            route1 = jev.resolve_route(self.identity(), "complex task", "plan", SIGNALS, USER_STEP, key="k")
+            route2 = jev.resolve_route(self.identity(), "complex task", "plan", SIGNALS, TOOL_STEP, key="k")
+        self.assertEqual((route1["model"], route1["effort"]), (jev.SOL, "high"))
+        self.assertEqual(route2["gate"], "cached_main_turn")
+        self.assertEqual(judge.call_count, 1)
 
-    def test_native_calls_replace_client_fast_and_max_with_the_jev_decision(self):
-        jev.native_dry = lambda: None
-        jev.load_key = lambda: "fixture-key"
-        for tier, depth, client_speed in ((jev.LUNA, "low", "priority"),
-                                         (jev.LUNA, "medium", "fast"),
-                                         (jev.SOL, "high", "priority"),
-                                         (jev.ASTRA, "xhigh", "fast")):
-            with self.subTest(tier=tier, depth=depth), mock.patch.object(
-                jev, "call_jev_routed", return_value={"answers": {
-                    "route": {"choice": f"{tier}:{depth}", "confidence": 0.1},
-                }}
-            ):
-                status, body = self.call(service_tier=client_speed,
-                                         reasoning={"effort": "max", "summary": "auto"})
-                self.assertEqual(status, 200, body)
-                sent = Edge.payloads[-1]
-                self.assertEqual(sent["model"], tier)
-                self.assertEqual(sent["reasoning"], {"effort": depth, "summary": "auto"})
-                self.assertEqual(sent["service_tier"], "default")
-                self.assertTrue(sent["stream"])
+    def test_new_main_turn_can_change_effort_but_not_model(self):
+        answers = [
+            {"answers": {"main_effort": {"choice": "high", "confidence": 1}}},
+            {"answers": {"main_effort": {"choice": "low", "confidence": 1}}},
+        ]
+        with mock.patch.object(jev, "call_jev_routed", side_effect=answers):
+            high = jev.resolve_route(self.identity(turn="a"), "plan", "", SIGNALS, USER_STEP, key="k")
+            low = jev.resolve_route(self.identity(turn="b"), "format result", "", SIGNALS, USER_STEP, key="k")
+        self.assertEqual((high["model"], high["effort"]), (jev.SOL, "high"))
+        self.assertEqual((low["model"], low["effort"]), (jev.SOL, "low"))
 
-    def test_kill_switch_and_shadow_do_not_inherit_fast(self):
-        jev.native_dry = lambda: None
-        for flag in (jev.OFF_PATH, jev.SHADOW_PATH):
-            with self.subTest(flag=os.path.basename(flag)):
-                with open(flag, "w"):
-                    pass
-                try:
-                    status, body = self.call(service_tier="priority")
-                    self.assertEqual(status, 200, body)
-                    self.assertEqual(Edge.payloads[-1]["service_tier"], "default")
-                finally:
-                    os.unlink(flag)
+    def test_missing_root_id_reroutes_user_turn_but_not_tool_continuation(self):
+        response = {"answers": {"main_effort": {"choice": "high", "confidence": 1}}}
+        identity = self.identity(turn="unknown")
+        with mock.patch.object(jev, "call_jev_routed", return_value=response) as judge:
+            jev.resolve_route(identity, "first", "", SIGNALS, USER_STEP, key="k")
+            jev.resolve_route(identity, "next user turn", "", SIGNALS, USER_STEP, key="k")
+            jev.resolve_route(identity, "next user turn", "", SIGNALS, TOOL_STEP, key="k")
+        self.assertEqual(judge.call_count, 2)
 
-    def test_compaction_is_judged_instead_of_pinned_to_sol_high(self):
-        jev.native_dry = lambda: None
-        jev.load_key = lambda: "fixture-key"
-        with mock.patch.object(jev, "call_jev_routed", return_value={"answers": {
-            "route": {"choice": f"{jev.ASTRA}:low", "confidence": 0.2},
-        }}) as judge:
-            status, body = self.call(input="You are creating a lossy continuation checkpoint")
-        self.assertEqual(status, 200, body)
-        judge.assert_called_once()
-        self.assertEqual(Edge.attempts[-1], (jev.ASTRA, "low"))
+    def test_subagent_route_is_locked_across_later_requests(self):
+        response = {"answers": {"subagent_route": {"choice": "astra:medium", "confidence": 0.9}}}
+        identity = self.identity("child", "c1", "subagent", "main")
+        with mock.patch.object(jev, "call_jev_routed", return_value=response) as judge:
+            first = jev.resolve_route(identity, "independent architecture review", "", SIGNALS, USER_STEP, key="k")
+            second = jev.resolve_route({**identity, "root_turn_id": "c2"}, "continue", "", SIGNALS, USER_STEP, key="k")
+        self.assertEqual((first["model"], first["effort"]), (jev.ASTRA, "medium"))
+        self.assertEqual(second["gate"], "locked_subagent")
+        self.assertEqual(judge.call_count, 1)
 
-    def test_usage_is_logged_for_streaming_and_nonstreaming_calls(self):
-        Edge.body = (
-            b'data: {"type":"response.completed","response":{"id":"r","status":"completed",'
-            b'"output":[],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80},'
-            b'"output_tokens":20,"output_tokens_details":{"reasoning_tokens":15}}}}\n\n'
-        )
-        logged = threading.Event()
-        original_log = jev.log_line
+    def test_jev_error_reuses_main_effort_and_new_subagent_uses_sol_medium(self):
+        self.state.save("main", "main", jev.SOL, "xhigh", "old")
+        with mock.patch.object(jev, "call_jev_routed", side_effect=TimeoutError):
+            main = jev.resolve_route(self.identity(turn="new"), "continue", "deep plan", SIGNALS, USER_STEP, key="k")
+            sub = jev.resolve_route(self.identity("child", "c", "subagent", "main"), "work", "", SIGNALS, USER_STEP, key="k")
+        self.assertEqual((main["model"], main["effort"]), (jev.SOL, "xhigh"))
+        self.assertEqual((sub["model"], sub["effort"]), (jev.SOL, "medium"))
 
-        def capture(record):
-            original_log(record)
-            logged.set()
+    def test_route_survives_state_object_restart(self):
+        self.state.save("child", "subagent", jev.TERRA, "medium", "one", "main")
+        reopened = ThreadState(self.state.path)
+        self.assertEqual(reopened.get("child")["model"], jev.TERRA)
+        self.assertEqual(reopened.get("child")["parent_thread_id"], "main")
 
-        with mock.patch.object(jev, "log_line", side_effect=capture):
-            for stream in (True, False):
-                with self.subTest(stream=stream):
-                    logged.clear()
-                    status, body = self.call(stream=stream)
-                    self.assertEqual(status, 200, body)
-                    self.assertTrue(logged.wait(2), "logging follows the terminal response")
-                    with open(jev.LOG_PATH) as handle:
-                        record = json.loads(handle.readlines()[-1])
-                    self.assertEqual(len(record["attempts"]), 1)
-                    attempt = record["attempts"][0]
-                    self.assertEqual(attempt["terminal_type"], "response.completed")
-                    self.assertEqual(attempt["usage"]["cached_input_tokens"], 80)
-                    self.assertEqual(attempt["usage"]["reasoning_tokens"], 15)
+    def test_corrupt_database_is_quarantined_and_recreated(self):
+        path = os.path.join(self.tmp.name, "broken.sqlite3")
+        with open(path, "wb") as fh:
+            fh.write(b"not sqlite")
+        repaired = ThreadState(path)
+        repaired.save("main", "main", jev.SOL, "medium", "turn")
+        self.assertEqual(repaired.get("main")["effort"], "medium")
+        self.assertTrue(any(name.startswith("broken.sqlite3.corrupt-")
+                            for name in os.listdir(self.tmp.name)))
 
-    def test_both_models_refusing_still_answers_the_caller(self):
-        Edge.refuse = (jev.GO_FRONTIER, jev.GO_STANDARD)
-        status, body = self.call()
-        self.assertEqual(status, 429)
-        self.assertIn(b"rate limit", body)
-        self.assertEqual(len(Edge.attempts), 2, "one try per tandem model, no loop")
-
-    def test_header_covers_streaming_nonstreaming_and_strips_replayed_metadata(self):
-        with open(jev.SIGNATURE_PATH, "w"):
-            pass
-        item = {"id": "msg", "type": "message", "role": "assistant",
-                "content": [{"type": "output_text", "text": "OK"}]}
-        Edge.body = b"".join(("data: " + json.dumps(event) + "\n\n").encode() for event in [
-            {"type": "response.output_item.added", "item": dict(item, content=[])},
-            {"type": "response.output_text.delta", "item_id": "msg", "content_index": 0, "delta": "OK"},
-            {"type": "response.completed",
-             "response": {"id": "r", "status": "completed", "output": [item]}},
-        ])
-        header = jev.answer_signature({"model": jev.GO_FRONTIER, "effort": "high"})
-        for stream in (True, False):
-            status, body = self.call(stream=stream, input=[
-                {"role": "assistant", "content": header + "Previous reply"},
-                {"role": "user", "content": "Continue"},
-            ])
-            self.assertEqual(status, 200)
-            self.assertEqual(Edge.payloads[-1]["input"][0]["content"], "Previous reply")
-            if stream:
-                events = [json.loads(line[6:]) for line in body.decode().splitlines()
-                          if line.startswith("data: ")]
-                text = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
-                self.assertEqual(text, header + "OK")
-                response = events[-1]["response"]
-            else:
-                response = json.loads(body)
-            self.assertEqual(response["output"][0]["content"][0]["text"], header + "OK")
-        # Shadow mode serves Astra while Jev proposes Luna; the header must
-        # describe the actual response, not the hypothetical choice.
-        with open(jev.SHADOW_PATH, "w"):
-            pass
-        jev.native_dry = lambda: None
-        jev.load_key = lambda: "fixture-key"
-        with mock.patch.object(jev, "call_jev_routed", return_value={"answers": {
-            "route": {"choice": f"{jev.LUNA}:low", "confidence": 0.9},
-        }}):
-            status, body = self.call(reasoning={"effort": "high"})
-        self.assertEqual(status, 200)
-        actual = jev.answer_signature({"model": jev.ASTRA, "effort": "high"})
-        self.assertEqual(json.loads(body)["output"][0]["content"][0]["text"], actual + "OK")
-
-    def test_a_relayed_stream_repeats_the_id_it_opened_on(self):
-        # The edge re-encodes the id of the terminal event. Handing the caller
-        # that pair is what the Responses transform in front of the router turns
-        # into an `invalid_responses_stream` error, so the relay keeps the id the
-        # stream opened on.
-        Edge.body = MISMATCHED
-        status, body = self.call(stream=True)
-        self.assertEqual(status, 200, body)
-        ids = []
-        for line in body.decode().splitlines():
-            if not line.startswith("data: ") or line[6:].strip() == "[DONE]":
-                continue
-            response = json.loads(line[6:]).get("response")
-            if isinstance(response, dict) and "id" in response:
-                ids.append(response["id"])
-        self.assertEqual(ids, ["resp_created", "resp_created"])
-        self.assertIn(b"data: [DONE]", body)
-
-    def test_an_expired_flip_is_served_natively_and_the_state_is_dropped(self):
-        # The window reopened: the first call after it probes the triptych again
-        # (not the tandem), is served there, and the stale auto state goes away.
-        with tempfile.TemporaryDirectory() as tmp:
-            state = os.path.join(tmp, "dry.json")
-            saved = (jev.native_dry, jev.DRY_STATE_PATH, jev.DRY_MANUAL_PATH)
-            jev.native_dry = self.saved[3]  # the real reader, over the temp paths
-            jev.DRY_STATE_PATH = state
-            jev.DRY_MANUAL_PATH = os.path.join(tmp, "flag")
-            with open(state, "w", encoding="utf-8") as fh:
-                json.dump({"reason": "quota", "at": "earlier", "until": time.time() - 1}, fh)
+    def test_concurrent_subagents_keep_independent_rows(self):
+        errors = []
+        def save(index):
             try:
-                status, body = self.call()
-                self.assertEqual(status, 200, body)
-                self.assertEqual([model for model, _ in Edge.attempts], [jev.ASTRA])
-                self.assertFalse(os.path.exists(state), "the stale flip must be dropped")
-            finally:
-                jev.native_dry, jev.DRY_STATE_PATH, jev.DRY_MANUAL_PATH = saved
+                self.state.save(f"child-{index}", "subagent", jev.TERRA,
+                                "medium", f"turn-{index}", "main")
+            except Exception as exc:
+                errors.append(exc)
+        threads = [threading.Thread(target=save, args=(index,)) for index in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertTrue(all(self.state.get(f"child-{index}")["parent_thread_id"] == "main"
+                            for index in range(12)))
 
-    def test_a_quota_flip_lasts_until_the_edge_says_the_window_reopens(self):
-        # The first attempt is a native tier (no Jev key in this harness), the
-        # edge refuses it with the reset instant, and the flip must record that
-        # instant: the next call after the quota returns goes back to the
-        # triptych instead of serving the tandem on a window that already
-        # reopened.
-        with tempfile.TemporaryDirectory() as tmp:
-            state = os.path.join(tmp, "dry.json")
-            saved = (jev.native_dry, jev.DRY_STATE_PATH, jev.DRY_MANUAL_PATH)
-            jev.native_dry = lambda: None
-            jev.DRY_STATE_PATH = state
-            jev.DRY_MANUAL_PATH = os.path.join(tmp, "flag")
-            try:
-                Edge.refuse = (jev.ASTRA,)
-                Edge.reset_at = time.time() + 1800
-                status, body = self.call()
-                self.assertEqual(status, 200, body)
-                self.assertEqual([model for model, _ in Edge.attempts], [jev.ASTRA, jev.GO_FRONTIER])
-                with open(state, encoding="utf-8") as fh:
-                    flipped = json.load(fh)
-                self.assertAlmostEqual(
-                    flipped["until"], Edge.reset_at + jev.DRY_RESET_SKEW_S, delta=2
-                )
-            finally:
-                jev.native_dry, jev.DRY_STATE_PATH, jev.DRY_MANUAL_PATH = saved
+    def test_display_claim_is_atomic_persistent_and_tool_only_can_release(self):
+        outcomes = []
+
+        def claim(index):
+            outcomes.append((index, self.state.claim_display(
+                "main", "turn", f"request-{index}")))
+
+        threads = [threading.Thread(target=claim, args=(index,)) for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sum(accepted for _index, accepted in outcomes), 1)
+        winner = next(index for index, accepted in outcomes if accepted)
+        self.assertTrue(self.state.finish_display("main", "turn", f"request-{winner}", False))
+        self.assertTrue(self.state.claim_display("main", "turn", "visible-request"))
+        self.assertTrue(self.state.finish_display("main", "turn", "visible-request", True))
+        reopened = ThreadState(self.state.path)
+        self.assertFalse(reopened.claim_display("main", "turn", "duplicate"))
+
+    def test_stale_unemitted_display_claim_is_recovered_after_restart(self):
+        self.assertTrue(self.state.claim_display("main", "turn", "dead-owner"))
+        with sqlite3.connect(self.state.path) as conn:
+            conn.execute(
+                "UPDATE display_claims SET updated_at = 0 WHERE thread_id = ?",
+                ("main",),
+            )
+        restarted = ThreadState(self.state.path)
+        self.assertTrue(restarted.claim_display(
+            "main", "turn", "new-owner", stale_after=1
+        ))
+        self.assertTrue(restarted.finish_display(
+            "main", "turn", "new-owner", emitted=True
+        ))
+        self.assertFalse(restarted.claim_display(
+            "main", "turn", "third-owner", stale_after=0
+        ))
+
+    def test_subagent_route_is_recorded_against_parent_root_turn(self):
+        self.state.save("main", "main", jev.SOL, "high", "root-7")
+        answer = {"answers": {"subagent_route": {
+            "choice": "terra:medium", "confidence": 0.9,
+        }}}
+        identity = self.identity("child", "child-turn", "subagent", "main")
+        identity["subagent_type"] = "explorer"
+        with mock.patch.object(jev, "call_jev_routed", return_value=answer):
+            result = jev.resolve_route(identity, "inspect repository", "", SIGNALS,
+                                       USER_STEP, key="k")
+        rows = self.state.delegations_for("main", "root-7")
+        self.assertEqual(result["parent_root_turn_id"], "root-7")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["model"], rows[0]["effort"]),
+                         (jev.TERRA, "medium"))
+        self.assertEqual(rows[0]["subagent_type"], "explorer")
+
+    def test_delegations_are_isolated_by_parent_root_turn(self):
+        self.state.record_delegation("c1", "main", "r1", jev.TERRA, "medium")
+        self.state.record_delegation("c2", "main", "r2", jev.ASTRA, "medium")
+        self.state.record_delegation("c3", "other", "r1", jev.LUNA, "high")
+        self.assertEqual([row["child_thread_id"] for row in
+                          self.state.delegations_for("main", "r1")], ["c1"])
+
+
+class NativeFailurePolicy(unittest.TestCase):
+    def test_no_external_models_are_routing_targets(self):
+        source = Path(jev.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("opencode-go/", source)
 
 
 if __name__ == "__main__":

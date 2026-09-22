@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Jev Route Lab</title>
+    <link rel="stylesheet" href="/test-suite/styles.css">
+  </head>
+  <body>
+    <div class="shell">
+      <header class="masthead">
+        <div class="brand-block">
+          <p class="eyebrow">LOCAL POLICY INSTRUMENT</p>
+          <h1>JEV <span>ROUTE LAB</span></h1>
+        </div>
+        <div class="service-state" aria-live="polite">
+          <span class="status-light" id="statusLight"></span>
+          <div>
+            <strong id="serviceLabel">连接中</strong>
+            <small id="policyVersion">policy —</small>
+          </div>
+        </div>
+      </header>
+
+      <main>
+        <section class="control-deck" aria-labelledby="runHeading">
+          <div class="deck-copy">
+            <p class="section-index">01 / EXECUTION</p>
+            <h2 id="runHeading">运行人工金标测试集</h2>
+            <p>每条任务只发送到 Jev 做路由判断，不执行任务本身。TypeSafe key 始终留在本机服务端。</p>
+          </div>
+          <div class="run-controls">
+            <label for="repeatCount">重复次数</label>
+            <select id="repeatCount">
+              <option value="1">1 轮 · 快速</option>
+              <option value="2">2 轮 · 对照</option>
+              <option value="3" selected>3 轮 · 稳定性</option>
+            </select>
+            <button class="run-button" id="runButton" type="button">
+              <span>RUN SUITE</span>
+              <span class="run-arrow" aria-hidden="true">↗</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="progress-rail" aria-live="polite">
+          <div class="progress-meta">
+            <span id="progressText">等待运行</span>
+            <span id="progressCount">0 / 0</span>
+          </div>
+          <div class="progress-track"><div id="progressBar"></div></div>
+        </section>
+
+        <section class="metrics" aria-label="测试摘要">
+          <article>
+            <span class="metric-label">FULL ROUTE</span>
+            <strong id="accuracyMetric">—</strong>
+            <small>模型与 effort 同时命中</small>
+          </article>
+          <article>
+            <span class="metric-label">PASSES</span>
+            <strong id="passesMetric">—</strong>
+            <small>通过 / 已完成</small>
+          </article>
+          <article>
+            <span class="metric-label">LATENCY P50</span>
+            <strong id="latencyMetric">—</strong>
+            <small>Jev 分类耗时</small>
+          </article>
+          <article>
+            <span class="metric-label">UNSTABLE</span>
+            <strong id="unstableMetric">—</strong>
+            <small>多轮结果不一致的样例</small>
+          </article>
+        </section>
+
+        <section class="route-map" aria-labelledby="routeHeading">
+          <div class="section-heading">
+            <div>
+              <p class="section-index">02 / ROUTE MAP</p>
+              <h2 id="routeHeading">路由命中分布</h2>
+            </div>
+            <p class="map-note">条带长度表示已观测次数；橙色刻度表示误判。</p>
+          </div>
+          <div class="route-grid" id="routeGrid"></div>
+        </section>
+
+        <section class="case-ledger" aria-labelledby="ledgerHeading">
+          <div class="section-heading ledger-heading">
+            <div>
+              <p class="section-index">03 / CASE LEDGER</p>
+              <h2 id="ledgerHeading">逐条判定</h2>
+            </div>
+            <div class="filters" role="group" aria-label="筛选测试结果">
+              <button class="filter active" data-filter="all" type="button">全部</button>
+              <button class="filter" data-filter="main" type="button">Main</button>
+              <button class="filter" data-filter="subagent" type="button">Sub-Agent</button>
+              <button class="filter" data-filter="failed" type="button">仅偏差</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>状态</th>
+                  <th>测试 / 原则</th>
+                  <th>期望路由</th>
+                  <th>最近观测</th>
+                  <th>置信度</th>
+                  <th>稳定性</th>
+                  <th>耗时</th>
+                </tr>
+              </thead>
+              <tbody id="caseRows"></tbody>
+            </table>
+          </div>
+          <p class="empty-state" id="emptyState">正在读取本地金标语料…</p>
+        </section>
+      </main>
+
+      <footer>
+        <span>127.0.0.1:4321</span>
+        <span>NO TASK EXECUTION · CLASSIFICATION ONLY</span>
+      </footer>
+    </div>
+
+    <script src="/test-suite/app.js" defer></script>
+  </body>
+</html>

@@ -1,0 +1,92 @@
+diff --git a/src/router.mjs b/src/router.mjs
+index 47214871..15340f81 100644
+--- a/src/router.mjs
++++ b/src/router.mjs
+@@ -959,22 +959,56 @@ function normalizeNativePromptCacheCompatibility(payload) {
+   return payload;
+ }
+ 
+-function routedHeaders() {
+-  return {
++const JEV_IDENTITY_HEADERS = new Set([
++  "openai-beta",
++  "originator",
++  "session-id",
++  "session_id",
++  "thread-id",
++  "traceparent",
++  "tracestate",
++  "x-client-request-id",
++  "x-openai-subagent",
++  "x-responsesapi-include-timing-metrics",
++]);
++
++function jevIdentityHeaders(identityRequest) {
++  const headers = {};
++  if (!identityRequest?.headers) return headers;
++  for (const [name, value] of Object.entries(identityRequest.headers)) {
++    const lower = name.toLowerCase();
++    if (!JEV_IDENTITY_HEADERS.has(lower) && !lower.startsWith("x-codex-")) continue;
++    if (value !== undefined) headers[lower] = Array.isArray(value) ? value.join(", ") : value;
++  }
++  return headers;
++}
++
++function routedHeaders(identityRequest) {
++  const headers = {
+     Authorization: `Bearer ${INTERNAL_KEY}`,
+     "Content-Type": "application/json",
+     "Accept-Encoding": "identity",
+     "User-Agent": `codex-router/${VERSION}`,
+   };
++  Object.assign(headers, jevIdentityHeaders(identityRequest));
++  return headers;
+ }
+ 
+ // DeepSeek's current model already speaks Codex's wire protocol. The shared
+ // API forwarder still owns credentials and upstream transport; bypass only
+ // LiteLLM, whose unknown-model fallback simulates native Responses streaming.
+ function routedResponsesTarget(route) {
++  const provider = providerForModel(route);
++  if (provider?.id === "jev") {
++    return `${String(provider.baseUrl).replace(/\/$/, "")}/responses`;
++  }
+   return `${usesDeepSeekResponses(route) ? API_BASE : GATEWAY_BASE}/responses`;
+ }
+ 
++function isJevRoute(route) {
++  return providerForModel(route)?.id === "jev";
++}
++
+ // LiteLLM translates Codex Responses requests into Chat Completions only after
+ // this router hands the turn to the gateway. A profile that rejects forced
+ // tool choices therefore has to be normalized here, before that translation
+@@ -2894,12 +2928,16 @@ async function summarizeWith(
+   }
+   // Compaction is another hop on the route's transport: a Grok summary can
+   // reason for as long as a turn, so it uses the same long-idle pool.
+-  const upstream = await fetchForRoute(route, routedResponsesTarget(route), {
++  const upstream = await fetchForRoute(
++    route,
++    isJevRoute(route) ? `${routedResponsesTarget(route)}/compact` : routedResponsesTarget(route),
++    {
+     method: "POST",
+-    headers: routedHeaders(),
++    headers: routedHeaders(isJevRoute(route) ? request : undefined),
+     body: serialized,
+     signal,
+-  });
++    },
++  );
+   return { upstream, bridged, bytes: Buffer.byteLength(serialized, "utf8") };
+ }
+ 
+@@ -3740,7 +3778,7 @@ async function buildRoutedRequest({ request, payload, route, agedInput }) {
+   return {
+     body: Buffer.from(JSON.stringify(routed), "utf8"),
+     target: routedResponsesTarget(route),
+-    headers: routedHeaders(),
++    headers: routedHeaders(isJevRoute(route) ? request : undefined),
+     // The exact mode used while constructing this body. Failover compares it
+     // with the immutable source contract as well as live state immediately
+     // before send, so transient sidecar changes cannot validate stale bytes.

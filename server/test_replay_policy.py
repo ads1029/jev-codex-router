@@ -42,7 +42,7 @@ class ReplayPolicy(unittest.TestCase):
                  mock.patch.object(backtest, "RESULT_PATH", str(result)), \
                  mock.patch.object(backtest.poc, "load_key", return_value="fixture"), \
                  mock.patch.object(backtest.poc, "post_json", return_value={"answers": {
-                     "route": {"choice": f"{routing_policy.LUNA}:low", "confidence": 0.1},
+                     "subagent_route": {"choice": "luna:high", "confidence": 0.1},
                  }}) as judge, \
                  mock.patch("sys.argv", ["backtest"]), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(backtest.main(), 0)
