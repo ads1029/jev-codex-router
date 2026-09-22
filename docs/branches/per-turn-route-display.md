@@ -51,7 +51,7 @@ Rules:
 - [x] Unit tests, dry semantic corpus, health, Codex Router status, and doctor executed.
 - [x] Desktop-compatible SSE behavior verified live; non-stream reconstruction verified by unit test.
 - [x] Branch diff reviewed against this document with every applicable pre-merge item checked.
-- [ ] Feature branch merged into `main` with a clean repository state except documented local artifacts.
+- [x] Feature branch merged into `main` with a clean repository state except documented local artifacts.
 
 ## Verification record
 
@@ -66,3 +66,4 @@ Rules:
 - Non-stream: SSE assembly plus the same response mutator produced one header and one final-answer delegation footer.
 - Doctor: all router/Jev checks passed except the existing host prerequisite `Node.js v22.12.0; 22.19 or newer required` (exit 1). This does not affect the running Python Jev service, but remains an environment maintenance item.
 - Negative integration attempt retained: a handcrafted Responses request without the native Codex caller envelope returned HTTP 502; no success was inferred from it.
+- Merge: `codex/per-turn-route-display` was merged locally into `main` as `9ade420`; the 72-test suite, dry corpus, service reinstall, health check, and Router status all passed again from `main`.
