@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -138,6 +139,68 @@ class CoordinatorState(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue(all(self.state.get(f"child-{index}")["parent_thread_id"] == "main"
                             for index in range(12)))
+
+    def test_display_claim_is_atomic_persistent_and_tool_only_can_release(self):
+        outcomes = []
+
+        def claim(index):
+            outcomes.append((index, self.state.claim_display(
+                "main", "turn", f"request-{index}")))
+
+        threads = [threading.Thread(target=claim, args=(index,)) for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sum(accepted for _index, accepted in outcomes), 1)
+        winner = next(index for index, accepted in outcomes if accepted)
+        self.assertTrue(self.state.finish_display("main", "turn", f"request-{winner}", False))
+        self.assertTrue(self.state.claim_display("main", "turn", "visible-request"))
+        self.assertTrue(self.state.finish_display("main", "turn", "visible-request", True))
+        reopened = ThreadState(self.state.path)
+        self.assertFalse(reopened.claim_display("main", "turn", "duplicate"))
+
+    def test_stale_unemitted_display_claim_is_recovered_after_restart(self):
+        self.assertTrue(self.state.claim_display("main", "turn", "dead-owner"))
+        with sqlite3.connect(self.state.path) as conn:
+            conn.execute(
+                "UPDATE display_claims SET updated_at = 0 WHERE thread_id = ?",
+                ("main",),
+            )
+        restarted = ThreadState(self.state.path)
+        self.assertTrue(restarted.claim_display(
+            "main", "turn", "new-owner", stale_after=1
+        ))
+        self.assertTrue(restarted.finish_display(
+            "main", "turn", "new-owner", emitted=True
+        ))
+        self.assertFalse(restarted.claim_display(
+            "main", "turn", "third-owner", stale_after=0
+        ))
+
+    def test_subagent_route_is_recorded_against_parent_root_turn(self):
+        self.state.save("main", "main", jev.SOL, "high", "root-7")
+        answer = {"answers": {"subagent_route": {
+            "choice": "terra:medium", "confidence": 0.9,
+        }}}
+        identity = self.identity("child", "child-turn", "subagent", "main")
+        identity["subagent_type"] = "explorer"
+        with mock.patch.object(jev, "call_jev_routed", return_value=answer):
+            result = jev.resolve_route(identity, "inspect repository", "", SIGNALS,
+                                       USER_STEP, key="k")
+        rows = self.state.delegations_for("main", "root-7")
+        self.assertEqual(result["parent_root_turn_id"], "root-7")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["model"], rows[0]["effort"]),
+                         (jev.TERRA, "medium"))
+        self.assertEqual(rows[0]["subagent_type"], "explorer")
+
+    def test_delegations_are_isolated_by_parent_root_turn(self):
+        self.state.record_delegation("c1", "main", "r1", jev.TERRA, "medium")
+        self.state.record_delegation("c2", "main", "r2", jev.ASTRA, "medium")
+        self.state.record_delegation("c3", "other", "r1", jev.LUNA, "high")
+        self.assertEqual([row["child_thread_id"] for row in
+                          self.state.delegations_for("main", "r1")], ["c1"])
 
 
 class NativeFailurePolicy(unittest.TestCase):

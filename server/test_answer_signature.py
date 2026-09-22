@@ -1,5 +1,7 @@
-"""The served model/effort heads every assistant message and never re-enters input."""
+"""Route presentation stays consistent across stream modes and never re-enters input."""
 import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -7,9 +9,10 @@ import jev_server as jev
 
 
 class AnswerHeader(unittest.TestCase):
-    HEADER = "**🧠 sol · thinking: low**\n\n"
+    HEADER = "**Jev route · Main · Sol low**\n\n"
     TAG = " · 🧠 sol:low · "
     LEGACY = "\n\n— 🧠 sol · low"
+    FOOTER = "\n\n**Delegation · Terra medium · Astra medium**"
 
     @staticmethod
     def frame(event):
@@ -20,8 +23,8 @@ class AnswerHeader(unittest.TestCase):
         return [json.loads(line[6:]) for line in stream.splitlines()
                 if line.startswith("data: ") and line[6:].strip() != "[DONE]"]
 
-    def relay(self, frames, header=HEADER):
-        marker = jev.SummaryMarker(self.TAG, header)
+    def relay(self, frames, header=HEADER, footer=None, signature_once=False):
+        marker = jev.SummaryMarker(self.TAG, header, footer, signature_once)
         return "".join(marker.feed(frame) for frame in frames) + marker.flush()
 
     def message(self, item_id, text, phase=None):
@@ -89,6 +92,18 @@ class AnswerHeader(unittest.TestCase):
         response = jev.assemble_sse(stream.encode())
         self.assertEqual(response["output"][0]["content"][0]["text"], text)
 
+    def test_nonstream_reconstruction_gets_the_same_header_and_footer(self):
+        assembled = jev.assemble_sse(b"".join(self.turn()))
+        marker = jev.SummaryMarker("", self.HEADER, self.FOOTER, signature_once=True)
+        for item in assembled["output"]:
+            marker._sign_message_item(item)
+        self.assertEqual(
+            assembled["output"][0]["content"][0]["text"],
+            self.HEADER + "Bonjour à toi." + self.FOOTER,
+        )
+        self.assertTrue(marker.signature_emitted)
+        self.assertTrue(marker.footer_emitted)
+
     def test_fragmented_utf8_stream_keeps_the_same_header_and_content(self):
         raw = b"".join(self.turn())
         chunks = [raw[i:i + 7] for i in range(0, len(raw), 7)]
@@ -120,6 +135,47 @@ class AnswerHeader(unittest.TestCase):
         self.assertEqual([e["delta"] for e in events],
                          [self.HEADER + "one", self.HEADER + "two", " more"])
 
+    def test_per_turn_mode_heads_only_the_first_message(self):
+        frames = [self.frame({"type": "response.output_text.delta", "item_id": item,
+                             "content_index": 0, "delta": text})
+                  for item, text in (("commentary", "working"), ("final", "answer"))]
+        events = self.events(self.relay(frames, signature_once=True))
+        self.assertEqual([event["delta"] for event in events],
+                         [self.HEADER + "working", "answer"])
+
+    def test_tool_only_response_does_not_consume_a_header(self):
+        marker = jev.SummaryMarker(self.TAG, self.HEADER, signature_once=True)
+        tool = {"id": "tool", "type": "function_call", "name": "run", "arguments": "{}"}
+        marker.feed(self.frame({"type": "response.output_item.done", "item": tool}))
+        marker.flush()
+        self.assertFalse(marker.signature_emitted)
+
+    def test_delegation_footer_is_only_on_the_final_answer(self):
+        commentary = self.message("commentary", "working", "commentary")
+        final = self.message("final", "answer", "final_answer")
+        frames = [
+            self.frame({"type": "response.output_item.added", "item": dict(commentary, content=[])}),
+            self.frame({"type": "response.output_text.delta", "item_id": "commentary",
+                        "content_index": 0, "delta": "working"}),
+            self.frame({"type": "response.output_text.done", "item_id": "commentary",
+                        "content_index": 0, "text": "working"}),
+            self.frame({"type": "response.output_item.added", "item": dict(final, content=[])}),
+            self.frame({"type": "response.output_text.delta", "item_id": "final",
+                        "content_index": 0, "delta": "answer"}),
+            self.frame({"type": "response.output_text.done", "item_id": "final",
+                        "content_index": 0, "text": "answer"}),
+            self.frame({"type": "response.output_item.done", "item": final}),
+            self.frame({"type": "response.completed", "response": {"output": [commentary, final]}}),
+        ]
+        events = self.events(self.relay(frames, footer=self.FOOTER, signature_once=True))
+        deltas = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
+        self.assertEqual(deltas, [self.HEADER + "working", "answer" + self.FOOTER])
+        final_done = [event for event in events if event["type"] == "response.output_text.done"][-1]
+        self.assertEqual(final_done["text"], "answer" + self.FOOTER)
+        completed = events[-1]["response"]["output"]
+        self.assertEqual(completed[0]["content"][0]["text"], self.HEADER + "working")
+        self.assertEqual(completed[1]["content"][0]["text"], "answer" + self.FOOTER)
+
     def test_complete_item_is_not_prefixed_twice(self):
         item = self.message("msg", self.HEADER + "hello", "commentary")
         stream = self.relay([self.frame({"type": "response.output_item.done", "item": item})])
@@ -137,7 +193,8 @@ class AnswerHeader(unittest.TestCase):
 
     def test_replayed_headers_and_legacy_footers_are_removed_even_when_display_is_off(self):
         payload = {"input": [
-            {"role": "assistant", "content": [{"type": "output_text", "text": self.HEADER + "answer"}]},
+            {"role": "assistant", "content": [{"type": "output_text",
+              "text": self.HEADER + "answer" + self.FOOTER}]},
             {"role": "assistant", "content": "old answer" + self.LEGACY},
             {"role": "assistant", "content": "An example:\n" + self.HEADER + "quoted"},
             {"role": "user", "content": [{"type": "input_text", "text": self.HEADER + "user text"}]},
@@ -150,11 +207,29 @@ class AnswerHeader(unittest.TestCase):
         self.assertEqual(payload["input"][3]["content"][0]["text"], self.HEADER + "user text")
 
     def test_header_generation_uses_the_actual_route_and_handles_unknown_effort(self):
-        with mock.patch.object(jev.os.path, "exists", return_value=True):
-            self.assertEqual(jev.answer_signature({"model": jev.SOL, "effort": "low"}), self.HEADER)
-            self.assertIn("thinking: non spécifié", jev.answer_signature({"model": jev.ASTRA}))
-        with mock.patch.object(jev.os.path, "exists", return_value=False):
-            self.assertIsNone(jev.answer_signature({"model": jev.LUNA, "effort": "low"}))
+        self.assertEqual(jev.answer_signature({"model": jev.SOL, "effort": "low"}), self.HEADER)
+        self.assertIn("Astra non spécifié", jev.answer_signature({"model": jev.ASTRA}))
+
+    def test_display_mode_supports_legacy_empty_and_explicit_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "display")
+            with mock.patch.object(jev, "SIGNATURE_PATH", path):
+                self.assertEqual(jev.route_display_mode(), "off")
+                for value, expected in (("", "per_message"), ("per_turn\n", "per_turn"),
+                                        ("off", "off"), ("invalid", "off")):
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write(value)
+                    self.assertEqual(jev.route_display_mode(), expected)
+
+    def test_structured_background_and_subagent_calls_suppress_presentation(self):
+        main = {"kind": "main"}
+        sub = {"kind": "subagent"}
+        self.assertTrue(jev.presentation_allowed("/v1/responses", {}, main))
+        self.assertFalse(jev.presentation_allowed("/v1/responses/compact", {}, main))
+        self.assertFalse(jev.presentation_allowed("/v1/responses", {"background": True}, main))
+        self.assertFalse(jev.presentation_allowed(
+            "/v1/responses", {"text": {"format": {"type": "json_schema"}}}, main))
+        self.assertFalse(jev.presentation_allowed("/v1/responses", {}, sub))
 
 
 if __name__ == "__main__":

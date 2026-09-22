@@ -61,6 +61,8 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from routing_policy import (ASTRA, EFFORTS, LUNA, MAIN_QUESTIONS, POLICY_VERSION,
@@ -490,11 +492,24 @@ def resolve_route(identity, task, prev_assistant, signals, step, key=None, disab
         if identity.get("subagent_type"):
             base_state["subagent_type"] = identity["subagent_type"]
 
+        def record_child(model, effort):
+            parent_id = identity.get("parent_thread_id")
+            parent = _thread_state.get(parent_id) if parent_id else None
+            parent_root = parent.get("root_turn_id") if parent else None
+            if role == "subagent" and parent_id and parent_root:
+                _thread_state.record_delegation(
+                    thread_id, parent_id, parent_root, model, effort,
+                    identity.get("subagent_type"),
+                )
+            return parent_root
+
         if role == "subagent" and saved:
+            parent_root = record_child(saved["model"], saved["effort"])
             return {
                 "model": saved["model"], "effort": saved["effort"],
                 "speed": "default", "gate": "locked_subagent",
                 "decision": None, "jev_usage": None, "jev_ms": None,
+                "parent_root_turn_id": parent_root,
             }
 
         if (role == "main" and saved and identity["root_turn_id"] != "unknown"
@@ -503,6 +518,7 @@ def resolve_route(identity, task, prev_assistant, signals, step, key=None, disab
                 "model": SOL, "effort": saved["effort"],
                 "speed": "default", "gate": "cached_main_turn",
                 "decision": None, "jev_usage": None, "jev_ms": None,
+                "parent_root_turn_id": None,
             }
 
         # A tool continuation with no trustworthy turn id must not trigger a fresh
@@ -512,6 +528,7 @@ def resolve_route(identity, task, prev_assistant, signals, step, key=None, disab
                 "model": SOL, "effort": saved["effort"],
                 "speed": "default", "gate": "continued_main_turn",
                 "decision": None, "jev_usage": None, "jev_ms": None,
+                "parent_root_turn_id": None,
             }
 
         fallback_effort = saved["effort"] if saved and role == "main" else "medium"
@@ -549,9 +566,11 @@ def resolve_route(identity, task, prev_assistant, signals, step, key=None, disab
             root_turn_id=identity["root_turn_id"],
             parent_thread_id=identity.get("parent_thread_id"),
         )
+        parent_root = record_child(model, effort)
         return {
             "model": model, "effort": effort, "speed": "default", "gate": gate,
             "decision": decision, "jev_usage": usage, "jev_ms": elapsed,
+            "parent_root_turn_id": parent_root,
         }
 
 
@@ -608,23 +627,69 @@ def route_marker(model, effort):
     return f" · {glyph} {short}" + (f":{effort}" if effort else "") + " · "
 
 
-def answer_signature(shown):
-    """Leading model/thinking label for each assistant message, when enabled."""
-    if not os.path.exists(SIGNATURE_PATH):
-        return None
+DISPLAY_MODES = ("off", "per_turn", "per_message")
+
+
+def route_display_mode():
+    """Read the local presentation mode; an empty legacy sentinel means per-message."""
+    try:
+        with open(SIGNATURE_PATH, encoding="utf-8") as handle:
+            value = handle.read(64).strip().lower()
+    except OSError:
+        return "off"
+    if not value:
+        return "per_message"
+    return value if value in DISPLAY_MODES else "off"
+
+
+def answer_signature(shown, role="Main"):
+    """Leading route label derived from the request that is actually forwarded."""
     short, glyph = route_label(shown.get("model"))
     effort = shown.get("effort") or "non spécifié"
-    return f"**{glyph} {short} · thinking: {effort}**\n\n"
+    return f"**Jev route · {role} · {short.title()} {effort}**\n\n"
+
+
+def delegation_summary(rows):
+    """Compact, stable Main-answer footer for this parent root turn."""
+    counts = Counter((row.get("model"), row.get("effort")) for row in rows)
+    if not counts:
+        return None
+    ordered = []
+    for (model, effort), count in counts.items():
+        short, _glyph = route_label(model)
+        suffix = f" ×{count}" if count > 1 else ""
+        ordered.append(f"{short.title()} {effort}{suffix}")
+    return "\n\n**Delegation · " + " · ".join(ordered) + "**"
+
+
+def presentation_allowed(path, payload, identity):
+    """Keep presentation metadata out of background and structured responses."""
+    if identity.get("kind") != "main" or "/compact" in path or payload.get("background") is True:
+        return False
+    text = payload.get("text")
+    text_format = text.get("format") if isinstance(text, dict) else None
+    response_format = payload.get("response_format")
+    if isinstance(text_format, dict) and text_format.get("type") not in (None, "text"):
+        return False
+    if isinstance(response_format, dict) and response_format.get("type") not in (None, "text"):
+        return False
+    return True
 
 
 # Only our exact presentation forms, at the boundaries of assistant text.
 # Retain the trailing form solely for old transcripts.
 HEADER_RX = re.compile(
-    r"\A\*\*(?:⚡|🧠|🚀|🌍|🐳|✨) [A-Za-z0-9._/-]+ · thinking: "
-    r"(?:low|medium|high|xhigh|max|non spécifié)\*\*\r?\n\r?\n")
+    r"\A(?:"
+    r"\*\*Jev route · (?:Main|Sub-Agent) · [A-Za-z0-9._/-]+ "
+    r"(?:low|medium|high|xhigh|max|non spécifié)\*\*"
+    r"|\*\*(?:⚡|🧠|🚀|🌍|🐳|✨) [A-Za-z0-9._/-]+ · thinking: "
+    r"(?:low|medium|high|xhigh|max|non spécifié)\*\*)\r?\n\r?\n")
 SIGNATURE_RX = re.compile(
     r"\s*\n*—\s+(?:⚡|🧠|🚀|🌍|🐳|✨)\s+[A-Za-z0-9._/-]+"
     r"(?:\s+·\s+(?:low|medium|high|xhigh|max))?\s*$")
+DELEGATION_RX = re.compile(
+    r"\s*\n\n\*\*Delegation(?: · [A-Za-z0-9._/-]+ "
+    r"(?:low|medium|high|xhigh|max)(?: ×\d+)?)+\*\*\s*$")
 
 
 def strip_signatures(payload):
@@ -638,7 +703,7 @@ def strip_signatures(payload):
             continue
         content = item.get("content")
         if isinstance(content, str):
-            cleaned = SIGNATURE_RX.sub("", HEADER_RX.sub("", content))
+            cleaned = DELEGATION_RX.sub("", SIGNATURE_RX.sub("", HEADER_RX.sub("", content)))
             if cleaned != content:
                 item["content"] = cleaned
                 removed += 1
@@ -649,7 +714,7 @@ def strip_signatures(payload):
             text = block.get("text")
             if not isinstance(text, str) or not text:
                 continue
-            cleaned = SIGNATURE_RX.sub("", HEADER_RX.sub("", text))
+            cleaned = DELEGATION_RX.sub("", SIGNATURE_RX.sub("", HEADER_RX.sub("", text)))
             if cleaned != text:
                 block["text"] = cleaned
                 removed += 1
@@ -696,16 +761,25 @@ class SummaryMarker:
     onto it before the block leaves.
     """
 
-    def __init__(self, marker, signature=None):
+    def __init__(self, marker, signature=None, footer=None, signature_once=False):
         self.marker = marker
         self.signature = signature or None
+        self.footer = footer or None
+        self.signature_once = signature_once
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._buf = ""
         self._block = []
         self._held = None  # (key, block_lines)
+        self._held_text = None  # (message key, block_lines) for final-answer suffixing
         self._headed = set()  # messages whose streamed text already received a header
         self._header_parts = {}  # first nonempty text part of each message
+        self._signature_key = None
+        self._final_messages = set()
+        self._footed = set()
         self._response_id = None  # the id this stream's completion must repeat
+        self.signature_emitted = False
+        self.footer_emitted = False
+        self.response_model = None
         self.usage = None
         self.terminal_type = None
 
@@ -742,17 +816,29 @@ class SummaryMarker:
             return value
         return value + self.marker
 
-    def _sign(self, value):
+    def _sign(self, value, key=None):
         """Prefix a full text representation once, preserving an empty output."""
         if not self.signature or not isinstance(value, str) or not value:
             return value
+        if self.signature_once:
+            if self._signature_key is None:
+                self._signature_key = key
+            if key != self._signature_key:
+                return value
+        self.signature_emitted = True
         return value if value.startswith(self.signature) else self.signature + value
+
+    def _append_footer(self, value):
+        if not self.footer or not isinstance(value, str) or not value:
+            return value
+        self.footer_emitted = True
+        return value if value.endswith(self.footer) else value + self.footer
 
     @staticmethod
     def _message_key(data):
         return data.get("item_id") or ("output", data.get("output_index", 0))
 
-    def _sign_done_block(self, block):
+    def _sign_done_block(self, block, add_footer=True):
         data = self._data(block)
         if not isinstance(data, dict):
             return block
@@ -762,25 +848,47 @@ class SummaryMarker:
             key = self._message_key(data)
             index = data.get("content_index", 0)
             if self._header_parts.setdefault(key, index) == index:
-                target["text"] = self._sign(text)
+                target["text"] = self._sign(text, key)
+            if add_footer and key in self._final_messages:
+                target["text"] = self._append_footer(target["text"])
         return self._rebuild(block, data)
 
     def _sign_message_item(self, item):
         """One header on the first nonempty text part of an assistant message."""
-        if (not self.signature or not isinstance(item, dict)
-                or item.get("type") != "message" or item.get("role") not in (None, "assistant")):
+        if (not isinstance(item, dict) or item.get("type") != "message"
+                or item.get("role") not in (None, "assistant")):
             return
+        item_id = item.get("id")
+        if item.get("phase") == "final_answer" and item_id:
+            self._final_messages.add(item_id)
         for index, part in enumerate(item.get("content") or []):
             if (isinstance(part, dict) and part.get("type") == "output_text"
                     and isinstance(part.get("text"), str) and part["text"]):
-                part["text"] = self._sign(part["text"])
-                self._header_parts.setdefault(item.get("id"), index)
+                if self.signature:
+                    part["text"] = self._sign(part["text"], item_id)
+                    self._header_parts.setdefault(item_id, index)
+                if item_id in self._final_messages and self.footer:
+                    part["text"] = self._append_footer(part["text"])
+                    self._footed.add(item_id)
                 return
 
     def _flush_held(self, out):
         if self._held is not None:
             out.append(self._emit(self._held[1]))
             self._held = None
+
+    def _flush_held_text(self, out, add_footer=False):
+        if self._held_text is None:
+            return
+        key, block = self._held_text
+        if add_footer and key in self._final_messages:
+            data = self._data(block)
+            if isinstance(data, dict):
+                data["delta"] = self._append_footer(data.get("delta"))
+                block = self._rebuild(block, data)
+                self._footed.add(key)
+        out.append(self._emit(block))
+        self._held_text = None
 
     def _tag_delta_block(self, block):
         data = self._data(block)
@@ -832,7 +940,7 @@ class SummaryMarker:
             response = data.get("response")
             if isinstance(response, dict) and isinstance(response.get("id"), str):
                 self._response_id = response["id"]
-        if self.signature and dtype == "response.output_item.added":
+        if (self.signature or self.footer) and dtype == "response.output_item.added":
             item = data.get("item")
             if isinstance(item, dict) and item.get("type") == "message":
                 self._sign_message_item(item)
@@ -841,25 +949,30 @@ class SummaryMarker:
                 self._flush_held(out)
                 out.append(self._emit(self._rebuild(block, data)))
                 return out
-        if self.signature and dtype == "response.output_text.delta":
+        if (self.signature or self.footer) and dtype == "response.output_text.delta":
             key = self._message_key(data)
             delta = data.get("delta")
-            if isinstance(delta, str) and delta and key not in self._headed:
+            if self.signature and isinstance(delta, str) and delta and key not in self._headed:
                 self._header_parts.setdefault(key, data.get("content_index", 0))
-                data["delta"] = self._sign(delta)
+                data["delta"] = self._sign(delta, key)
                 self._headed.add(key)
                 block = self._rebuild(block, data)
             self._flush_held(out)
+            if self.footer and key in self._final_messages:
+                self._flush_held_text(out)
+                self._held_text = (key, block)
+                return out
             out.append(self._emit(block))
             return out
-        if self.signature and dtype in ("response.output_text.done", "response.content_part.done"):
+        if (self.signature or self.footer) and dtype in ("response.output_text.done", "response.content_part.done"):
             self._flush_held(out)
+            self._flush_held_text(out, add_footer=True)
             out.append(self._emit(self._sign_done_block(block)))
             return out
-        if self.signature and dtype == "response.content_part.added":
+        if (self.signature or self.footer) and dtype == "response.content_part.added":
             part = data.get("part") or {}
             if part.get("type") == "output_text" and part.get("text"):
-                block = self._sign_done_block(block)
+                block = self._sign_done_block(block, add_footer=False)
                 self._headed.add(self._message_key(data))
             self._flush_held(out)
             out.append(self._emit(block))
@@ -903,12 +1016,20 @@ class SummaryMarker:
                 return out
             if self.signature and item.get("type") == "message":
                 self._flush_held(out)
+                self._flush_held_text(out, add_footer=True)
+                out.append(self._emit(self._tag_item_block(block)))
+                return out
+            if self.footer and item.get("type") == "message":
+                self._flush_held(out)
+                self._flush_held_text(out, add_footer=True)
                 out.append(self._emit(self._tag_item_block(block)))
                 return out
         if dtype in TERMINAL_EVENT_TYPES:
             response = data.get("response")
             self.terminal_type = dtype
             self.usage = usage_counts(response.get("usage")) if isinstance(response, dict) else None
+            if isinstance(response, dict) and isinstance(response.get("model"), str):
+                self.response_model = response["model"]
             if (
                 self._response_id
                 and isinstance(response, dict)
@@ -919,9 +1040,11 @@ class SummaryMarker:
                 # the id it already saw.
                 response["id"] = self._response_id
                 block = self._rebuild(block, data)
+            self._flush_held_text(out, add_footer=True)
             out.append(self._emit(self._tag_item_block(block)))
             return out
         self._flush_held(out)
+        self._flush_held_text(out)
         out.append(self._emit(block))
         return out
 
@@ -944,6 +1067,7 @@ class SummaryMarker:
     def flush(self):
         out = []
         self._flush_held(out)
+        self._flush_held_text(out, add_footer=True)
         if self._block:
             out.append(self._emit(self._block))
             self._block = []
@@ -1308,11 +1432,42 @@ class Handler(BaseHTTPRequestHandler):
         native_model = model
         dry_reason = None
 
-        # Display the model actually serving the request, including shadow and
-        # operational fallbacks, rather than a hypothetical classification.
+        # Presentation is generated from the route actually sent upstream. It
+        # is display-only and stripped before either Jev or the model sees the
+        # history again.
         shown = {"model": model, "effort": effort or (payload.get("reasoning") or {}).get("effort")}
         marker = route_marker(shown["model"], shown["effort"])
-        signature = answer_signature(shown)
+        display_mode = route_display_mode()
+        display_gate = "off"
+        display_claim = None
+        signature = None
+        signature_once = False
+        footer = None
+        allowed = presentation_allowed(path, payload, identity)
+        if allowed and display_mode == "per_message":
+            signature = answer_signature(shown)
+            display_gate = "per_message"
+        elif allowed and display_mode == "per_turn":
+            signature_once = True
+            if identity["root_turn_id"] == "unknown":
+                signature = answer_signature(shown)
+                display_gate = "unknown_root_fallback"
+            else:
+                owner = self.headers.get("x-client-request-id") or str(uuid.uuid4())
+                if _thread_state.claim_display(
+                        identity["thread_id"], identity["root_turn_id"], owner):
+                    signature = answer_signature(shown)
+                    display_claim = (identity["thread_id"], identity["root_turn_id"], owner)
+                    display_gate = "claimed"
+                else:
+                    display_gate = "already_claimed"
+        elif display_mode != "off":
+            display_gate = "suppressed"
+
+        if allowed and display_mode != "off":
+            footer = delegation_summary(_thread_state.delegations_for(
+                identity["thread_id"], identity["root_turn_id"]
+            ))
 
         def apply_route(payload, model, effort):
             payload["model"] = model
@@ -1331,8 +1486,16 @@ class Handler(BaseHTTPRequestHandler):
 
         out_path = path if path.startswith("/v1") else "/v1" + path
         self._attempts = []
-        status, out_kind, ctype, _quota_hit, unwritten, _resets_at = self._forward(
-            payload, out_path, stream_requested, debug, marker, model, signature)
+        self._signature_emitted = False
+        self._footer_emitted = False
+        self._response_model = None
+        try:
+            status, out_kind, ctype, _quota_hit, unwritten, _resets_at = self._forward(
+                payload, out_path, stream_requested, debug, marker, model,
+                signature, footer, signature_once)
+        finally:
+            if display_claim is not None:
+                _thread_state.finish_display(*display_claim, emitted=self._signature_emitted)
         retried = False
         fallback = None
         if unwritten is not None:
@@ -1365,7 +1528,13 @@ class Handler(BaseHTTPRequestHandler):
             "thread_id": identity["thread_id"],
             "root_turn_id": identity["root_turn_id"],
             "parent_thread_id": identity["parent_thread_id"],
+            "parent_root_turn_id": resolved.get("parent_root_turn_id"),
             "routing_role": identity["kind"],
+            "display_mode": display_mode,
+            "display_gate": display_gate,
+            "route_header_emitted": self._signature_emitted,
+            "delegation_summary_emitted": self._footer_emitted,
+            "response_model": self._response_model,
             "jev_ms": jev_ms,
             "total_ms": int((time.time() - t0) * 1000),
             "status": status,
@@ -1382,7 +1551,8 @@ class Handler(BaseHTTPRequestHandler):
             "task": task[:110],
         })
 
-    def _forward(self, payload, out_path, stream_requested, debug, marker, model, signature=None):
+    def _forward(self, payload, out_path, stream_requested, debug, marker, model,
+                 signature=None, footer=None, signature_once=False):
         """One relay attempt to the local caller edge, streamed straight back.
 
         Returns (status, out_kind, ctype, quota_hit, unwritten, resets_at).
@@ -1433,7 +1603,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                markerer = SummaryMarker(marker, signature)
+                markerer = SummaryMarker(marker, signature, footer, signature_once)
                 while True:
                     chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
                     if not chunk:
@@ -1473,9 +1643,14 @@ class Handler(BaseHTTPRequestHandler):
                         response_status = assembled.get("status")
                         if response_status in ("completed", "incomplete", "failed"):
                             attempt["terminal_type"] = f"response.{response_status}"
-                        headerer = SummaryMarker("", signature)
+                        headerer = SummaryMarker("", signature, footer, signature_once)
                         for item in assembled.get("output") or []:
                             headerer._sign_message_item(item)
+                        self._signature_emitted = headerer.signature_emitted
+                        self._footer_emitted = headerer.footer_emitted
+                        response_model = assembled.get("model")
+                        if isinstance(response_model, str):
+                            self._response_model = response_model
                         data = json.dumps(assembled).encode("utf-8")
                         out_ctype = "application/json"
                 self.send_response(status)
@@ -1489,6 +1664,10 @@ class Handler(BaseHTTPRequestHandler):
             if markerer is not None:
                 attempt["usage"] = markerer.usage
                 attempt["terminal_type"] = markerer.terminal_type
+                attempt["response_model"] = markerer.response_model
+                self._signature_emitted = markerer.signature_emitted
+                self._footer_emitted = markerer.footer_emitted
+                self._response_model = markerer.response_model
             conn.close()
 
 

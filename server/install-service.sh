@@ -9,9 +9,14 @@ PYTHON="$(command -v /usr/local/bin/python3 || command -v python3)"
 LABEL="${JEV_ROUTER_LABEL:-com.minjiehuang.jev-router}"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOGDIR="$HOME/Library/Logs"
+DISPLAY_MODE="$HOME/.codex/codex-router/jev-router.signature"
 
 [ -x "$PYTHON" ] || { echo "python3 not found"; exit 1; }
 mkdir -p "$LOGDIR"
+mkdir -p "$(dirname "$DISPLAY_MODE")"
+if [ ! -e "$DISPLAY_MODE" ]; then
+  (umask 077; printf 'per_turn\n' > "$DISPLAY_MODE")
+fi
 
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

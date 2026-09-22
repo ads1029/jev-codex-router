@@ -35,6 +35,22 @@ Jev 为 Codex 的 Main thread 选择推理强度，并为已经创建的 Sub-Age
 
 Astra 仅用于升级 Sub-Agent：两次不同修复仍同样失败、证据与假设矛盾、Sol 无法判断根因、不可逆/高风险/跨系统架构决定，或需要独立复核。Main thread 仍由 Sol 负责决策、执行和最终验证。
 
+### 路由可见性
+
+默认安装启用 `per_turn` 显示模式。每个 Main `root_turn_id` 的第一条非空助手文本会由 Router 添加：
+
+```text
+Jev route · Main · Sol high
+```
+
+工具优先的响应不会消耗标题；标题会等待同回合下一条可见文本。Sub-Agent 内容不会被加进 Main 标题，其锁定路由按 `parent_thread_id + parent root_turn_id` 记录，并在 Main 最终答案末尾聚合：
+
+```text
+Delegation · Terra medium ×2 · Astra medium
+```
+
+显示模式由 `~/.codex/codex-router/jev-router.signature` 的内容控制：`off`、`per_turn` 或兼容旧行为的 `per_message`。标题和委派摘要在历史重新分类或转发前会被剥离；结构化 JSON、后台调用和 compaction 只写日志，不修改正文。日志中的 `model/effort` 表示 Router 实际发给上游的请求，`response_model` 仅在上游明确报告时记录。
+
 ## 架构
 
 ```text
@@ -79,7 +95,7 @@ python3 -m unittest discover -s server -p 'test_*.py'
 python3 poc/route_poc.py --dry
 ```
 
-单元测试覆盖四档 Main effort、七个 Sub-Agent 模板、非法组合、同回合复用、子任务锁定、父子隔离、Jev 失败回退、SQLite 重启/损坏恢复、身份头转发和 SSE 行为。`poc/tasks.json` 是同时覆盖 Main 与 Sub-Agent 的人工金标语料；真实 Jev 验收需要有效 TypeSafe key。
+单元测试覆盖四档 Main effort、七个 Sub-Agent 模板、非法组合、同回合复用、子任务锁定、父子隔离、每回合标题、委派聚合、Jev 失败回退、SQLite 重启/损坏恢复、身份头转发和 SSE 行为。`poc/tasks.json` 是同时覆盖 Main 与 Sub-Agent 的人工金标语料；真实 Jev 验收需要有效 TypeSafe key。
 
 策略准确性的测试原则、发布门槛和影子测试流程见 [`ROUTING_TESTS.md`](ROUTING_TESTS.md)。
 

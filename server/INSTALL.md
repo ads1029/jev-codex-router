@@ -17,6 +17,17 @@
 
 可视化策略测试面板位于 `http://127.0.0.1:4321/test-suite`。它会消耗少量 TypeSafe 分类额度，但不会执行语料中的任务，也不会把 TypeSafe key 暴露给前端。
 
+路由标题默认为每个 Main 用户回合一次。切换模式后无需修改提示词：
+
+```sh
+printf 'per_turn\n' > ~/.codex/codex-router/jev-router.signature   # 推荐
+printf 'per_message\n' > ~/.codex/codex-router/jev-router.signature # 旧行为
+printf 'off\n' > ~/.codex/codex-router/jev-router.signature
+chmod 600 ~/.codex/codex-router/jev-router.signature
+```
+
+`per_turn` 使用 SQLite 原子 claim；工具调用没有产生文本时会释放 claim。Sub-Agent 路由只进入父回合的最终 `Delegation` 摘要，不会冒充 Main 路由。严格 JSON、后台调用和 compaction 不注入展示文本。
+
 `JEV_ROUTER_PORT` 可覆盖 4321，`CODEX_ROUTER_PORT` 可覆盖 Codex Router 的 4202。launchd plist 位于 `~/Library/LaunchAgents/com.minjiehuang.jev-router.plist`。
 
 ## 密钥
