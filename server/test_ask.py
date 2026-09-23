@@ -301,6 +301,32 @@ class AskEndpointTests(unittest.TestCase):
         self.assertIn("unknown test ids", payload["error"]["message"])
         judge.assert_not_called()
 
+    def test_compact_request_uses_native_responses_path_and_json_relay(self):
+        seen = {}
+
+        def fake_forward(handler, payload, out_path, stream_requested, *_args, **_kwargs):
+            seen.update(payload=payload, out_path=out_path,
+                        stream_requested=stream_requested)
+            handler._json(200, {"id": "compact-fixture", "status": "completed"})
+            return 200, "json", "application/json", False, None, None
+
+        body = {
+            "model": "jev/auto",
+            "stream": False,
+            "input": [{"role": "user", "content": "You are creating a lossy continuation checkpoint."}],
+        }
+        with mock.patch.object(jev_server, "load_key", return_value=""), \
+             mock.patch.object(jev_server.Handler, "_forward", new=fake_forward):
+            status, content_type, raw = self.raw_post("/v1/responses/compact", body)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(content_type, "application/json")
+        self.assertEqual(json.loads(raw)["id"], "compact-fixture")
+        self.assertEqual(seen["out_path"], "/v1/responses")
+        self.assertFalse(seen["stream_requested"])
+        self.assertTrue(seen["payload"]["stream"])
+        self.assertEqual(seen["payload"]["model"], jev_server.SOL)
+
 
 if __name__ == "__main__":
     unittest.main()

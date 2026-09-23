@@ -51,6 +51,8 @@ Delegation · Terra medium ×2 · Astra medium
 
 显示模式由 `~/.codex/codex-router/jev-router.signature` 的内容控制：`off`、`per_turn` 或兼容旧行为的 `per_message`。标题和委派摘要在历史重新分类或转发前会被剥离；结构化 JSON、后台调用和 compaction 只写日志，不修改正文。日志中的 `model/effort` 表示 Router 实际发给上游的请求，`response_model` 仅在上游明确报告时记录。
 
+Codex Router 使用 `/responses/compact` 标记远程上下文压缩，使 Jev 能保留任务身份并关闭展示注入；Jev 转发原生模型前会将其还原为 `/v1/responses`。compact 保持非流式 JSON 调用语义，但本地 caller edge 可返回 SSE，Jev 会重组为单个 JSON 响应。
+
 ### 可编辑路由配置
 
 内置默认值位于 [`config/routing-policy.json`](config/routing-policy.json)。在 `http://127.0.0.1:4321/test-suite` 保存后，会原子写入权限为 `0600` 的用户配置：

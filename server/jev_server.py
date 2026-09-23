@@ -650,6 +650,14 @@ def apply_effective_route(payload, model, effort):
     return payload
 
 
+def native_responses_path(path):
+    """Map Jev's compact marker back to the native Responses endpoint."""
+    normalized = path if path.startswith("/v1") else "/v1" + path
+    if normalized.rstrip("/") == "/v1/responses/compact":
+        return "/v1/responses"
+    return normalized
+
+
 DISPLAY_MODES = ("off", "per_turn", "per_message")
 
 
@@ -1541,7 +1549,10 @@ class Handler(BaseHTTPRequestHandler):
         # Explicitly override UI effort/Fast preferences before native forwarding.
         apply_effective_route(payload, model, effort)
 
-        out_path = path if path.startswith("/v1") else "/v1" + path
+        # `/compact` is a Jev-facing marker added by Codex Router so this hop
+        # keeps the task identity and suppresses presentation. The native
+        # Responses transport has no such endpoint and must receive `/responses`.
+        out_path = native_responses_path(path)
         self._attempts = []
         self._signature_emitted = False
         self._footer_emitted = False
@@ -1606,6 +1617,8 @@ class Handler(BaseHTTPRequestHandler):
             "stripped": stripped,
             "would": would,
             "task": task[:110],
+            "request_path": path,
+            "upstream_path": out_path,
         })
 
     def _forward(self, payload, out_path, stream_requested, debug, marker, model,

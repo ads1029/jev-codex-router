@@ -204,6 +204,16 @@ class CoordinatorState(unittest.TestCase):
 
 
 class NativeFailurePolicy(unittest.TestCase):
+    def test_compact_marker_maps_to_native_responses_endpoint(self):
+        self.assertEqual(jev.native_responses_path("/v1/responses/compact"),
+                         "/v1/responses")
+        self.assertEqual(jev.native_responses_path("/responses/compact/"),
+                         "/v1/responses")
+        self.assertEqual(jev.native_responses_path("/v1/responses"),
+                         "/v1/responses")
+        self.assertEqual(jev.native_responses_path("/responses/background"),
+                         "/v1/responses/background")
+
     def test_jev_route_overrides_codex_ui_reasoning_strength(self):
         payload = {"model": "jev/auto", "reasoning": {"effort": "max"},
                    "service_tier": "fast", "stream": False}
