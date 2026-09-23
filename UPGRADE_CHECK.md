@@ -62,4 +62,4 @@ Doctor 输出中的 `WARN` 在 doctor 自身退出码为 `0` 时不构成失败�
 4. 完整退出并重新打开 Codex Desktop，使其重新读取刷新后的模型目录。
 5. 若失败，保留完整输出；不要反复覆盖配置或手工编辑生成的 `litellm.yaml`/managed TOML。
 
-已知当前主机的 `model-router codex doctor` 会因 Node.js 版本低于其要求而失败。因此在升级 Node.js 前，严格脚本会正确返回 `RESULT=FAIL`；这不代表脚本错误，而是环境尚未达到完整验收门槛。
+当前主机通过 NVM 默认使用 Node.js 24 LTS。若未来 `model-router codex doctor` 再次报告 Node 版本过低，应先确认全新登录 shell 的 `node -v`，因为已经运行的 Codex Desktop 会继续继承启动时的旧 PATH，直到应用完全重启。
