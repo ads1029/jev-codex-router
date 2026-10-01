@@ -168,15 +168,17 @@ fi
 
 patch_log="$TMP/patch.log"
 if timed "$STEP_TIMEOUT" "$ROOT/integration/apply-codex-router-patch.sh" "$ROUTER" >"$patch_log" 2>&1; then
-  pass "Jev identity patch applies or is already present"
+  pass "Jev identity and stall patches apply or are already present"
 else
   rc=$?
-  fail "Jev identity patch (exit $rc)"
+  fail "Jev identity or stall patch (exit $rc)"
   if [ "$rc" -eq 2 ]; then
     printf '\nRESULT=FAIL patch_incompatible checks=%s failures=%s\n' "$CHECKS" "$FAILURES" >&2
     exit 2
   fi
 fi
+
+run "Jev stream stall boundary" timed "$STEP_TIMEOUT" node "$ROOT/integration/test-jev-stream-stall.mjs" "$ROUTER" || true
 
 run "Jev launchd service install/restart" timed "$STEP_TIMEOUT" bash "$ROOT/server/install-service.sh" || true
 run "generic provider inventory" timed "$STEP_TIMEOUT" "$MODEL_ROUTER" codex providers generic list --json || true
@@ -216,6 +218,8 @@ with urllib.request.urlopen(sys.argv[2], timeout=5) as response:
 assert body.get("ok") is True and body.get("service") == "jev-router"
 assert body.get("policy_version") and body.get("policy_revision", "").startswith("sha256:")
 catalog = json.loads((base / "merged-models.json").read_text())
+native = json.loads((base / "native-models.json").read_text())
+assert all(model in json.dumps(native) for model in ("gpt-6.1-sol", "gpt-6-luna"))
 picker = json.loads((base / "model-picker.json").read_text())
 default = json.loads((base / "codex-default-model.json").read_text())
 assert "jev/auto" in json.dumps(catalog)
@@ -229,7 +233,12 @@ policy = base / "jev-routing-policy.json"
 if policy.exists():
     assert (policy.stat().st_mode & 0o777) == 0o600
     config = json.loads(policy.read_text())
-    assert config["main"]["model"] == "gpt-5.6-sol"
+    assert config["main"]["model"] == "gpt-6.1-sol"
+    routes = config["subagents"]["routes"]
+    assert routes["luna:high"]["model"] == "gpt-6-luna"
+    assert routes["sol:medium"]["model"] == "gpt-6.1-sol"
+    assert "terra:medium" not in routes
+    assert routes["luna:xhigh"]["model"] == "gpt-6-luna"
 PY
 then
   pass "health, policy, catalog, picker, default, display mode, and permissions"
@@ -285,9 +294,10 @@ if [ "$LIVE" -eq 1 ]; then
     live_started=$(date +%s)
     if timed "$LIVE_TIMEOUT" "$CODEX_BIN" exec --ephemeral --skip-git-repo-check -C "$TMP" \
         -m jev/auto --json -o "$live_message" \
-        'Reply exactly JEV_UPGRADE_OK. Do not use tools.' >"$live_events" 2>&1; then
+        'Reply with JEV_UPGRADE_OK on its own line. Do not use tools.' >"$live_events" 2>&1; then
       if grep -Eq '^\*\*Jev route · Main · Sol (low|medium|high|xhigh)\*\*$' "$live_message" \
           && grep -q '^JEV_UPGRADE_OK$' "$live_message" \
+          && [ "$(grep -Ec '^\*\*Jev route · Main · Sol (low|medium|high|xhigh)\*\*$' "$live_message")" -ge 2 ] \
           && python3 - "$HOME/.codex/codex-router/jev-router-live.jsonl" "$live_started" <<'PY'
 import json, sys
 from datetime import datetime
@@ -298,11 +308,12 @@ for line in open(sys.argv[1], encoding="utf-8"):
     try: at = datetime.fromisoformat(row.get("at", "")).timestamp()
     except Exception: continue
     if (at >= float(sys.argv[2]) - 2
-            and row.get("task", "").startswith("Reply exactly JEV_UPGRADE_OK")
+            and row.get("task", "").startswith("Reply with JEV_UPGRADE_OK")
             and row.get("status") == 200
             and row.get("routing_role") == "main"
-            and row.get("model") == "gpt-5.6-sol"
-            and row.get("route_header_emitted") is True):
+            and row.get("model") == "gpt-6.1-sol"
+            and row.get("route_header_emitted") is True
+            and row.get("route_footer_emitted") is True):
         found = True
 assert found
 PY

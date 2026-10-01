@@ -35,7 +35,7 @@ writes (or not) and Codex keeps going.
 ## Written data (minimal prefix, no secrets)
 
 ```json
-{"at": "...", "model": "gpt-5.6-astra", "call_type": "acompletion", "stream": true,
+{"at": "...", "model": "gpt-6-astra", "call_type": "acompletion", "stream": true,
  "n_messages": 3, "last_user": "…600 chars max…", "source": "jev-tap"}
 ```
 

@@ -1,7 +1,7 @@
 {
-  "version": "coordinator-v2",
+  "version": "coordinator-v5",
   "main": {
-    "model": "gpt-5.6-sol",
+    "model": "gpt-6.1-sol",
     "default_effort": "medium",
     "efforts": {
       "low": "Settled path: execute, summarize, delegate, format or confirm; no new strategy.",
@@ -14,27 +14,22 @@
     "default_route": "sol:medium",
     "routes": {
       "luna:high": {
-        "model": "gpt-5.6-luna",
+        "model": "gpt-6-luna",
         "effort": "high",
         "description": "Narrow work requiring careful reasoning, checking, or synthesis."
       },
       "luna:xhigh": {
-        "model": "gpt-5.6-luna",
+        "model": "gpt-6-luna",
         "effort": "xhigh",
-        "description": "Bounded but reasoning-deep work that does not need a stronger model."
-      },
-      "terra:medium": {
-        "model": "gpt-5.6-terra",
-        "effort": "medium",
-        "description": "Repository exploration, reading, routine implementation, or parallel investigation."
+        "description": "Bounded deep reasoning, repository exploration, reading, or parallel investigation previously assigned to Terra."
       },
       "sol:medium": {
-        "model": "gpt-5.6-sol",
+        "model": "gpt-6.1-sol",
         "effort": "medium",
         "description": "Multi-step implementation or autonomous judgment."
       },
       "sol:high": {
-        "model": "gpt-5.6-sol",
+        "model": "gpt-6.1-sol",
         "effort": "high",
         "description": "Complex debugging, strict verification, or security review."
       },

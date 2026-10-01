@@ -18,6 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import jev_server  # noqa: E402
+from thread_state import ThreadState
 
 
 def choice_question(criteria):
@@ -107,6 +108,12 @@ class AskEndpointTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls.state_tmp = tempfile.TemporaryDirectory()
+        cls.state_patch = mock.patch.object(
+            jev_server, "_thread_state",
+            ThreadState(os.path.join(cls.state_tmp.name, "routes.sqlite3")),
+        )
+        cls.state_patch.start()
         cls.server = jev_server.ThreadingHTTPServer(("127.0.0.1", 0), jev_server.Handler)
         cls.server.daemon_threads = True
         cls.port = cls.server.server_address[1]
@@ -117,6 +124,8 @@ class AskEndpointTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
+        cls.state_patch.stop()
+        cls.state_tmp.cleanup()
 
     def post(self, body, path="/ask"):
         request = urllib.request.Request(

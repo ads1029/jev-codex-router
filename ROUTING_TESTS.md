@@ -5,9 +5,10 @@
 ## 一、判定原则
 
 1. **最小充分能力**：选择能可靠完成任务的最低 effort 或最低 Sub-Agent 模板。不能为了省资源而降低成功率，也不能把普通工作长期推到高档。
-2. **主线程模型不变**：Main thread 永远是 `gpt-5.6-sol`，只允许 `low|medium|high|xhigh`；任何其他模型或 `max` 都是合同错误。
+2. **主线程模型不变**：新 Main thread 使用 `gpt-6.1-sol`，只允许 `low|medium|high|xhigh`；升级前已锁定的 `gpt-6-sol` 或 `gpt-5.6-sol` 会话保持原模型。其他新模型或 `max` 都是合同错误。
 3. **按任务状态判断**：输入长度不是难度。`继续`、`执行下一步` 必须结合当前目标、最近助手意图、工具结果和继承动作判断。
 4. **回合内稳定**：同一 `root_turn_id` 的工具续调用、重试和 SSE 过程不得重新分类或改变 effort。
+   第一条非空助手文本显示开头路由；最终答案末尾再次显示相同模型/强度。有 Sub-Agent 时委派摘要跟随其后。精确文本回复、结构化输出、后台调用和 compaction 不注入展示文字。
 5. **子任务锁定**：Sub-Agent 首次选择后，整个子任务固定同一模型与 effort；新回合、服务重启和 resume 都不能改变。
 6. **Astra 只处理升级**：只有卡点诊断、矛盾证据、高风险架构或独立复核才能使用 Astra。普通的困难实现仍应是 `Sol high`。
 7. **失败不换路由**：Jev 超时、无效输出、402 或原生 429 不得使已有任务换模；新 Sub-Agent 失败时回退 `Sol medium`，Main thread 沿用上一 effort 或首次使用 `Sol medium`。
@@ -18,7 +19,7 @@
 ### A. 合同测试，要求 100% 通过
 
 - Main thread 四档都保持 Sol，并拒绝 `max`。
-- Sub-Agent 只接受七个模板，拒绝 Luna medium、Terra high、Astra high/xhigh/max 等组合。
+- Sub-Agent 只接受六个模板；原 Terra 场景改为 Luna xhigh，并拒绝全部 Terra、Luna medium、Astra high/xhigh/max 等组合。
 - 同回合复用、Sub-Agent 锁定、父子隔离、SQLite 重启恢复和并发写入。
 - 身份头白名单、Responses 历史、工具调用、SSE 和原生错误透传。
 
@@ -30,7 +31,7 @@ python3 -m unittest discover -s server -p 'test_*.py'
 
 ### B. 语义金标测试
 
-[`poc/tasks.json`](poc/tasks.json) 包含四档 Main 样例、七个 Sub-Agent 模板、简单与复杂的 `继续` 对照，以及 Astra 升级与普通复杂调试的边界。
+[`poc/tasks.json`](poc/tasks.json) 包含四档 Main 样例、六个 Sub-Agent 模板、原 Terra 场景改投 Luna xhigh 的样例、简单与复杂的 `继续` 对照，以及 Astra 升级与普通复杂调试的边界。
 
 无密钥时验证语料和请求合同：
 

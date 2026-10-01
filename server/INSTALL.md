@@ -17,7 +17,7 @@
 
 可视化策略测试面板位于 `http://127.0.0.1:4321/test-suite`。它会消耗少量 TypeSafe 分类额度，但不会执行语料中的任务，也不会把 TypeSafe key 暴露给前端。
 
-同一页面的 `POLICY CONFIG` 可编辑并热加载独立路由配置。首次保存写入 `~/.codex/codex-router/jev-routing-policy.json`（`0600`）；后续保存先创建带时间戳的备份。Main 固定为 Sol，只能启用 `low|medium|high|xhigh`；Sub-Agent 只能启用 Luna `high|xhigh`、Terra `medium`、Sol `medium|high`、Astra `low|medium`。配置变化不重算已锁定线程。
+同一页面的 `POLICY CONFIG` 可编辑并热加载独立路由配置。首次保存写入 `~/.codex/codex-router/jev-routing-policy.json`（`0600`）；后续保存先创建带时间戳的备份。新 Main 固定为 Sol 6.1，只能启用 `low|medium|high|xhigh`；Sub-Agent 只能启用 Luna `high|xhigh`、Sol 6.1 `medium|high`、Astra `low|medium`。配置变化不重算已锁定线程，旧 Sol 6 会话保持原模型。
 
 路由标题默认为每个 Main 用户回合一次。切换模式后无需修改提示词：
 

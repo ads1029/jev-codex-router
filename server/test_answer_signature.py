@@ -176,6 +176,38 @@ class AnswerHeader(unittest.TestCase):
         self.assertEqual(completed[0]["content"][0]["text"], self.HEADER + "working")
         self.assertEqual(completed[1]["content"][0]["text"], "answer" + self.FOOTER)
 
+    def test_main_route_footer_is_visible_on_final_after_commentary(self):
+        footer = jev.final_route_signature({"model": jev.SOL, "effort": "low"})
+        commentary = self.message("commentary", "working", "commentary")
+        final = self.message("final", "answer", "final_answer")
+        frames = [
+            self.frame({"type": "response.output_item.added", "item": dict(commentary, content=[])}),
+            self.frame({"type": "response.output_text.delta", "item_id": "commentary",
+                        "content_index": 0, "delta": "working"}),
+            self.frame({"type": "response.output_item.done", "item": commentary}),
+            self.frame({"type": "response.output_item.added", "item": dict(final, content=[])}),
+            self.frame({"type": "response.output_text.delta", "item_id": "final",
+                        "content_index": 0, "delta": "answer"}),
+            self.frame({"type": "response.output_text.done", "item_id": "final",
+                        "content_index": 0, "text": "answer"}),
+            self.frame({"type": "response.output_item.done", "item": final}),
+            self.frame({"type": "response.completed", "response": {"output": [commentary, final]}}),
+        ]
+        events = self.events(self.relay(frames, footer=footer, signature_once=True))
+        deltas = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
+        self.assertEqual(deltas, [self.HEADER + "working", "answer" + footer])
+        self.assertEqual(events[-1]["response"]["output"][-1]["content"][0]["text"],
+                         "answer" + footer)
+
+    def test_exact_reply_and_compact_do_not_get_presentation(self):
+        main = {"kind": "main"}
+        self.assertFalse(jev.presentation_allowed(
+            "/v1/responses", {}, main, "Reply exactly TEST_OK. Do not use tools."))
+        self.assertFalse(jev.presentation_allowed(
+            "/v1/responses", {}, main, "只回复 TEST_OK，不要使用工具。"))
+        self.assertFalse(jev.presentation_allowed(
+            "/v1/responses/compact", {}, main, "ordinary task"))
+
     def test_complete_item_is_not_prefixed_twice(self):
         item = self.message("msg", self.HEADER + "hello", "commentary")
         stream = self.relay([self.frame({"type": "response.output_item.done", "item": item})])
@@ -192,9 +224,10 @@ class AnswerHeader(unittest.TestCase):
         self.assertNotIn(self.HEADER, json.dumps(events))
 
     def test_replayed_headers_and_legacy_footers_are_removed_even_when_display_is_off(self):
+        final_route = jev.final_route_signature({"model": jev.SOL, "effort": "low"})
         payload = {"input": [
             {"role": "assistant", "content": [{"type": "output_text",
-              "text": self.HEADER + "answer" + self.FOOTER}]},
+              "text": self.HEADER + "answer" + final_route + self.FOOTER}]},
             {"role": "assistant", "content": "old answer" + self.LEGACY},
             {"role": "assistant", "content": "An example:\n" + self.HEADER + "quoted"},
             {"role": "user", "content": [{"type": "input_text", "text": self.HEADER + "user text"}]},

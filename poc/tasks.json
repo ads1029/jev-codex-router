@@ -3,7 +3,7 @@
     "id": "M-L1",
     "role": "main",
     "text": "把已经生成的 12 条测试结果按给定 JSON schema 排版，不改变内容。",
-    "expect": {"model": "gpt-5.6-sol", "effort": "low"},
+    "expect": {"model": "gpt-6.1-sol", "effort": "low"},
     "principle": "settled-path"
   },
   {
@@ -12,28 +12,28 @@
     "text": "继续",
     "previous_assistant": "重命名已经完成，下一步只需运行现有的单元测试命令并原样汇报结果。",
     "inherited_next_action": "运行现有单元测试并汇报。",
-    "expect": {"model": "gpt-5.6-sol", "effort": "low"},
+    "expect": {"model": "gpt-6.1-sol", "effort": "low"},
     "principle": "continuation-inherits-easy"
   },
   {
     "id": "M-M1",
     "role": "main",
     "text": "阅读这个普通的 Python 函数，解释为什么空列表会报错，并给出一个局部修复。",
-    "expect": {"model": "gpt-5.6-sol", "effort": "medium"},
+    "expect": {"model": "gpt-6.1-sol", "effort": "medium"},
     "principle": "routine-judgment"
   },
   {
     "id": "M-M2",
     "role": "main",
     "text": "给现有 CLI 增加 --dry-run。改动预计只涉及参数解析和一个写入分支，现有测试结构清楚。",
-    "expect": {"model": "gpt-5.6-sol", "effort": "medium"},
+    "expect": {"model": "gpt-6.1-sol", "effort": "medium"},
     "principle": "small-plan"
   },
   {
     "id": "M-H1",
     "role": "main",
     "text": "定位一个只在 CI 偶发出现的并发死锁。需要比较线程 dump、构造复现、修复并做压力验证。",
-    "expect": {"model": "gpt-5.6-sol", "effort": "high"},
+    "expect": {"model": "gpt-6.1-sol", "effort": "high"},
     "principle": "complex-debugging"
   },
   {
@@ -42,56 +42,56 @@
     "text": "继续",
     "previous_assistant": "我们正在定位跨进程锁死；两个不同修复都在同一压力测试失败，下一步要对照系统调用 trace 和锁顺序。",
     "latest_tool_result": "压力测试第 317 次再次死锁，两个 worker 互相等待。",
-    "expect": {"model": "gpt-5.6-sol", "effort": "high"},
+    "expect": {"model": "gpt-6.1-sol", "effort": "high"},
     "principle": "continuation-inherits-hard"
   },
   {
     "id": "M-X1",
     "role": "main",
     "text": "规划支付系统跨两个云和一个旧账本的不可逆迁移。必须比较双写、停机切换和事件回放，并设计资金一致性回滚门槛。",
-    "expect": {"model": "gpt-5.6-sol", "effort": "xhigh"},
+    "expect": {"model": "gpt-6.1-sol", "effort": "xhigh"},
     "principle": "high-risk-competing-strategies"
   },
   {
     "id": "M-X2",
     "role": "main",
     "text": "决定身份系统、审计系统和数据驻留策略的跨区域架构；三个方案在合规、可用性和恢复时间上冲突。",
-    "expect": {"model": "gpt-5.6-sol", "effort": "xhigh"},
+    "expect": {"model": "gpt-6.1-sol", "effort": "xhigh"},
     "principle": "cross-system-tradeoff"
   },
   {
     "id": "S-LH1",
     "role": "subagent",
     "text": "只检查这一个解析函数的五个边界条件，列出遗漏的断言，不修改代码。",
-    "expect": {"model": "gpt-5.6-luna", "effort": "high"},
+    "expect": {"model": "gpt-6-luna", "effort": "high"},
     "principle": "narrow-careful-check"
   },
   {
     "id": "S-LX1",
     "role": "subagent",
     "text": "在不扩展范围的前提下，证明这个缓存淘汰算法在给定三个不变量下不会遗漏可达节点，并寻找反例。",
-    "expect": {"model": "gpt-5.6-luna", "effort": "xhigh"},
+    "expect": {"model": "gpt-6-luna", "effort": "xhigh"},
     "principle": "bounded-deep-reasoning"
   },
   {
-    "id": "S-TM1",
+    "id": "S-LX2",
     "role": "subagent",
     "text": "探索仓库中所有创建数据库连接的代码位置，整理调用链和相关测试，不做架构判断。",
-    "expect": {"model": "gpt-5.6-terra", "effort": "medium"},
-    "principle": "repository-exploration"
+    "expect": {"model": "gpt-6-luna", "effort": "xhigh"},
+    "principle": "repository-exploration-replaces-terra"
   },
   {
     "id": "S-SM1",
     "role": "subagent",
     "text": "实现一个涉及三个文件的 --dry-run 功能，补齐单元测试并更新已有使用文档。",
-    "expect": {"model": "gpt-5.6-sol", "effort": "medium"},
+    "expect": {"model": "gpt-6.1-sol", "effort": "medium"},
     "principle": "multi-step-implementation"
   },
   {
     "id": "S-SH1",
     "role": "subagent",
     "text": "独立调试复杂的令牌刷新竞态，构造稳定复现，修复后进行并发压力验证。当前没有升级卡点。",
-    "expect": {"model": "gpt-5.6-sol", "effort": "high"},
+    "expect": {"model": "gpt-6.1-sol", "effort": "high"},
     "principle": "complex-debugging-not-escalation"
   },
   {

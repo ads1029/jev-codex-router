@@ -32,14 +32,16 @@ class Usage(unittest.TestCase):
     def test_reasoning_is_not_billed_twice(self):
         usage = {"input_tokens": 1_000_000, "cached_input_tokens": 800_000,
                  "output_tokens": 100_000, "reasoning_tokens": 90_000}
-        self.assertEqual(report.token_credits(j.SOL, usage), 78.0)
-        self.assertEqual(report.token_credits(j.LUNA, usage), 4.4)
+        self.assertIsNone(report.token_credits(j.SOL, usage))
+        self.assertIsNone(report.token_credits(j.LUNA, usage))
+        self.assertEqual(report.token_credits("gpt-5.6-sol", usage), 78.0)
+        self.assertEqual(report.token_credits("gpt-5.6-luna", usage), 4.4)
 
     def test_retries_count_and_external_fallback_does_not_inflate_native_savings(self):
         usage = {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 0}
         entries = [{"attempts": [
-            {"model": j.LUNA, "speed": "default", "status": 500, "usage": usage},
-            {"model": j.SOL, "speed": "default", "status": 200, "usage": usage},
+            {"model": "gpt-5.6-luna", "speed": "default", "status": 500, "usage": usage},
+            {"model": "gpt-5.6-sol", "speed": "default", "status": 200, "usage": usage},
             {"model": j.ASTRA, "speed": "default", "status": 429, "usage": None},
             {"model": "external", "speed": "default", "status": 200, "usage": usage},
         ]}, {"model": j.LUNA}]
@@ -58,6 +60,20 @@ class Usage(unittest.TestCase):
                                    2 * report.turn_cost(model, speed="default"))
             self.assertAlmostEqual(report.turn_cost(model, speed="fast"),
                                    2 * report.turn_cost(model, speed="default"))
+
+    def test_six_one_api_prices_are_distinct_from_historical_six(self):
+        self.assertEqual(report.PRICES[j.SOL], (2.0, 10.0, 0.1, 2.5))
+        self.assertEqual(report.PRICES["gpt-6-sol"], (2.0, 10.0, 0.2, 2.5))
+        self.assertEqual(report.PRICES[j.LUNA], (0.1, 0.5, 0.01, 0.125))
+        self.assertEqual(report.PRICES["gpt-5.6-sol"], (4.0, 20.0, 0.4, 5.0))
+        self.assertEqual(report.PRICES["gpt-5.6-luna"], (0.2, 1.2, 0.02, 0.25))
+        attempts = [{"attempts": [{"model": j.SOL, "speed": "default",
+                                  "usage": {"input_tokens": 1000,
+                                            "cached_input_tokens": 0,
+                                            "output_tokens": 0}}]}]
+        result = report.measured_usage(attempts)
+        self.assertEqual((result["native_attempts"], result["priced_attempts"],
+                          result["unknown_attempts"]), (1, 0, 1))
 
 
 if __name__ == "__main__":

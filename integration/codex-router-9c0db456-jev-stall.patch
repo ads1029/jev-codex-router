@@ -1,0 +1,15 @@
+diff --git a/src/router.mjs b/src/router.mjs
+--- a/src/router.mjs
++++ b/src/router.mjs
+@@ -4791,8 +4791,10 @@
+           ? new EmptyCompletionGuard(contentType, {
+               maxPreludeBytes: EMPTY_COMPLETION_PRELUDE_BYTES,
+               maxPreludeMs: EMPTY_COMPLETION_PRELUDE_MS,
++              // Jev relays native reasoning, which can pause for over 30s after its first event.
++              // Keep the first-event deadline and empty-completion checks unchanged.
+               maxStreamStallMs: canonicalProviderId(route.provider) === "grok-oauth"
+                 ? GROK_STREAM_STALL_MS
+-                : EMPTY_COMPLETION_PRELUDE_MS,
++                : isJevRoute(route) ? 240_000 : EMPTY_COMPLETION_PRELUDE_MS,
+             })
+           : undefined;

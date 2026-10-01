@@ -80,6 +80,31 @@ class CoordinatorState(unittest.TestCase):
         self.assertEqual((high["model"], high["effort"]), (jev.SOL, "high"))
         self.assertEqual((low["model"], low["effort"]), (jev.SOL, "low"))
 
+    def test_existing_5_6_main_thread_keeps_model_across_policy_upgrade(self):
+        self.state.save("main", "main", "gpt-5.6-sol", "high", "old")
+        response = {"answers": {"main_effort": {"choice": "low", "confidence": 1}}}
+        with mock.patch.object(jev, "call_jev_routed", return_value=response):
+            result = jev.resolve_route(self.identity(turn="new"), "format result", "", SIGNALS,
+                                       USER_STEP, key="k")
+        self.assertEqual((result["model"], result["effort"]), ("gpt-5.6-sol", "low"))
+        self.assertEqual(self.state.get("main")["model"], "gpt-5.6-sol")
+
+    def test_existing_6_main_thread_keeps_model_after_sol_6_1_upgrade(self):
+        self.state.save("main", "main", "gpt-6-sol", "high", "old")
+        response = {"answers": {"main_effort": {"choice": "low", "confidence": 1}}}
+        with mock.patch.object(jev, "call_jev_routed", return_value=response):
+            result = jev.resolve_route(self.identity(turn="new"), "format result", "", SIGNALS,
+                                       USER_STEP, key="k")
+        self.assertEqual((result["model"], result["effort"]), ("gpt-6-sol", "low"))
+        self.assertEqual(self.state.get("main")["model"], "gpt-6-sol")
+
+    def test_existing_5_6_main_thread_keeps_model_on_jev_failure(self):
+        self.state.save("main", "main", "gpt-5.6-sol", "xhigh", "old")
+        with mock.patch.object(jev, "call_jev_routed", side_effect=TimeoutError):
+            result = jev.resolve_route(self.identity(turn="new"), "continue", "", SIGNALS,
+                                       USER_STEP, key="k")
+        self.assertEqual((result["model"], result["effort"]), ("gpt-5.6-sol", "xhigh"))
+
     def test_missing_root_id_reroutes_user_turn_but_not_tool_continuation(self):
         response = {"answers": {"main_effort": {"choice": "high", "confidence": 1}}}
         identity = self.identity(turn="unknown")
@@ -181,7 +206,7 @@ class CoordinatorState(unittest.TestCase):
     def test_subagent_route_is_recorded_against_parent_root_turn(self):
         self.state.save("main", "main", jev.SOL, "high", "root-7")
         answer = {"answers": {"subagent_route": {
-            "choice": "terra:medium", "confidence": 0.9,
+            "choice": "luna:xhigh", "confidence": 0.9,
         }}}
         identity = self.identity("child", "child-turn", "subagent", "main")
         identity["subagent_type"] = "explorer"
@@ -192,7 +217,7 @@ class CoordinatorState(unittest.TestCase):
         self.assertEqual(result["parent_root_turn_id"], "root-7")
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["model"], rows[0]["effort"]),
-                         (jev.TERRA, "medium"))
+                         (jev.LUNA, "xhigh"))
         self.assertEqual(rows[0]["subagent_type"], "explorer")
 
     def test_delegations_are_isolated_by_parent_root_turn(self):

@@ -6,7 +6,7 @@ Codex Desktop 或 Codex Router 更新后，在本仓库执行一个命令：
 ./integration/post-upgrade-check.sh
 ```
 
-脚本会重新应用或确认 Jev 身份透传补丁、重装 Jev launchd 服务、刷新模型目录、恢复 `jev/auto` 的可见性和默认值、重启 Codex Router，然后执行单元测试、语义语料、健康检查、配置检查、Router doctor，以及一次真实的临时 Codex 对话。
+脚本会重新应用或确认 Jev 身份透传及流停顿补丁、重装 Jev launchd 服务、刷新模型目录、恢复 `jev/auto` 的可见性和默认值、重启 Codex Router，然后执行单元测试、语义语料、健康检查、配置检查、Router doctor，以及一次真实的临时 Codex 对话。
 
 脚本不会输出 TypeSafe key、Router caller secret 或 ChatGPT token。真实对话会使用一次 Jev 分类和一次原生模型调用。若只需要不消耗模型额度的本地检查：
 
@@ -23,7 +23,7 @@ Codex Desktop 或 Codex Router 更新后，在本仓库执行一个命令：
 完整验收成功必须同时满足：
 
 1. 脚本退出码为 `0`，末行包含 `RESULT=PASS full post-upgrade acceptance succeeded`。
-2. Jev 身份补丁已应用，或脚本确认同一补丁已经存在。
+2. Jev 身份及专用流停顿补丁已应用，且安装代码保留 `jev/auto` 已开始输出后 240 秒的停顿上限；首次响应仍为 30 秒，其他 provider 不变。
 3. Generic provider `jev` 必须启用，并严格指向 `http://127.0.0.1:<JEV_ROUTER_PORT>/v1`（默认端口 4321），adapter 为 `openai-responses`。
 4. `jev/auto` 同时存在于合并目录、模型选择器 visible 列表和 Router 默认模型中。
 5. Jev 与 Codex Router 服务均为 running，健康响应为 `ok=true`，Router 没有 degraded 项。
@@ -38,7 +38,7 @@ Doctor 输出中的 `WARN` 在 doctor 自身退出码为 `0` 时不构成失败�
 下列任一情况都属于验收失败：
 
 - 退出码 `1`：一个或多个必要检查失败。查看相邻的 `[FAIL]` 项；即使其他项目通过，也不能发布为成功。
-- 退出码 `2`：现有身份补丁与新版 Codex Router 源码不兼容。脚本会停止，不会强行应用旧补丁；需要人工迁移补丁并重新完成验收。
+- 退出码 `2`：任一 Jev 补丁与新版 Codex Router 源码不兼容。脚本会停止，不会强行应用旧补丁；需要人工迁移补丁并重新完成验收。
 - 退出码 `3`：所有可执行的本地检查通过，但调用者使用了 `--no-live`，因此只能认定为 partial，不能作为完整升级验收。
 - 退出码 `10`：参数错误、缺少必要命令或基础运行环境不可用。
 - `~/.jev.env` 缺失或权限不是 `0600`。

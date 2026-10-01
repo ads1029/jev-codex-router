@@ -8,7 +8,7 @@ Replays real turns from the last N days:
 and compares the "API-equivalent" cost of both scenarios at published prices
 (short context, Sep 2026):
 
-  astra $10/$50 · sol $4/$20 · terra $2/$12 · luna $0.20/$1.20 (standard speed)
+  astra $10/$50 · Sol 6.1 $2/$10 · Luna 6 $0.10/$0.50; legacy 5.6 rows retained.
 
 Usage: python3 backtest_savings.py [--days 7] [--limit-unique 300]
 """
@@ -23,9 +23,12 @@ _spec.loader.exec_module(poc)
 SESS_ROOT = os.path.expanduser("~/.codex/sessions")
 RESULT_PATH = os.path.expanduser("~/.codex/codex-router/jev-backtest.json")
 
-# Prices per 1M tokens (short context, OpenAI API page, Sep 2026)
+# Prices per 1M tokens (short context, OpenAI API model pages, Oct 2026)
 PRICES = {
     "gpt-6-astra":   (10.00, 50.00, 1.00, 12.50),   # (input, output, cached_in, cache_write)
+    "gpt-6.1-sol":   (2.00, 10.00, 0.10, 2.50),
+    "gpt-6-sol":     (2.00, 10.00, 0.20, 2.50),  # historical sessions
+    "gpt-6-luna":    (0.10, 0.50, 0.01, 0.125),
     "gpt-5.6-sol":   (4.00, 20.00, 0.40, 5.00),
     "gpt-5.6-terra": (2.00, 12.00, 0.20, 2.50),
     "gpt-5.6-luna":  (0.20, 1.20, 0.02, 0.25),
@@ -224,7 +227,7 @@ def main():
         f"{k.split('/')[-1]} ${v:.0f}" for k, v in sorted(scen.items(), key=lambda x: x[1])))
     print(f"full-Astra baseline: ${astra_all:.0f} (fixed token volume; not measured quota)")
     print("-" * 72)
-    for k in ("gpt-5.6-luna", "gpt-5.6-sol", "gpt-6-astra"):
+    for k in ("gpt-6-luna", "gpt-6.1-sol", "gpt-5.6-terra", "gpt-6-astra"):
         print(f"  {k:<14} {dist_counts.get(k,0):>4} turns · ${dist_costs.get(k,0):.2f}")
     print(f"result: {RESULT_PATH}")
     return 0

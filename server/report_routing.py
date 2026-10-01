@@ -34,7 +34,8 @@ BACKTEST.md's 7-day replay (237 turns: 684M input, 98.3 % of it cached reads,
 1.6M output, i.e. ≈2.89M input / 6.8k output per turn, cached reads priced at
 10 % of input and cache writes at 1.25x):
 
-    astra $10.00/$50.00 · sol $4.00/$20.00 · luna $0.20/$1.20 (standard)
+    Historical: astra $10.00/$50.00 · Sol 5.6 $4.00/$20.00 · Luna 5.6
+    $0.20/$1.20. New Sol 6.1 and Luna 6 use their own published rates below.
 
 One unit = one standard-speed luna turn. Historical Fast calls retain their
 API x2 multiplier according to the logged speed; changing the current policy
@@ -63,15 +64,18 @@ import sys
 LIVE_LOG = os.path.expanduser("~/.codex/codex-router/jev-router-live.jsonl")
 BACKTEST_STATE = os.path.expanduser("~/.codex/codex-router/jev-backtest.json")
 
-LUNA, SOL, ASTRA = "gpt-5.6-luna", "gpt-5.6-sol", "gpt-6-astra"
+LUNA, SOL, ASTRA = "gpt-6-luna", "gpt-6.1-sol", "gpt-6-astra"
 
 # Prices per 1M tokens (input, output, cached input, cache write), short context,
-# Sep 2026 — kept identical to poc/backtest_savings.py so the two tools agree.
+# Oct 2026 — kept identical to poc/backtest_savings.py so the two tools agree.
 PRICES = {
     ASTRA: (10.00, 50.00, 1.00, 12.50),
-    SOL: (4.00, 20.00, 0.40, 5.00),
+    SOL: (2.00, 10.00, 0.10, 2.50),
+    "gpt-6-sol": (2.00, 10.00, 0.20, 2.50),  # historical sessions
     "gpt-5.6-terra": (2.00, 12.00, 0.20, 2.50),
-    LUNA: (0.20, 1.20, 0.02, 0.25),
+    LUNA: (0.10, 0.50, 0.01, 0.125),
+    "gpt-5.6-sol": (4.00, 20.00, 0.40, 5.00),
+    "gpt-5.6-luna": (0.20, 1.20, 0.02, 0.25),
     # Codex-dry tandem (Go allowance), off-peak.
     "deepseek/deepseek-v4.1-flash": (0.15, 0.60, 0.015, 0.15),
 }
@@ -87,7 +91,11 @@ MIX = {"input": 2_886_560, "cached": 2_836_607, "output": 6_819}
 SHORT = {
     LUNA: "luna",
     SOL: "sol",
+    "gpt-6-sol": "sol",
     ASTRA: "astra",
+    "gpt-5.6-luna": "luna",
+    "gpt-5.6-sol": "sol",
+    "gpt-5.6-terra": "terra",
     "opencode-go/deepseek-v4.1-flash": "tandem",
     "deepseek/deepseek-v4.1-flash": "tandem",
     "opencode-go/glm-5.3-flash": "tandem",
@@ -96,10 +104,12 @@ CHEAPEST = LUNA
 # Threshold used by historical tier policies, not by current joint decisions.
 CONF_GATE = 0.5  # historical diagnostics only; joint routing has no confidence gate
 
-# Standard ChatGPT credit rates, 2026-09-20:
+# Historical standard ChatGPT credit rates, 2026-09-20. GPT-6 rates are not
+# inferred from API prices; GPT-6 attempts remain unknown in credit estimates.
 # https://learn.chatgpt.com/docs/pricing
 # (input, cached input, output) per million tokens. Reasoning is part of output.
-CREDIT_RATES = {LUNA: (5.0, 0.5, 30.0), SOL: (100.0, 10.0, 500.0),
+CREDIT_RATES = {"gpt-5.6-luna": (5.0, 0.5, 30.0),
+                "gpt-5.6-sol": (100.0, 10.0, 500.0),
                 ASTRA: (250.0, 25.0, 1250.0)}
 
 
@@ -129,7 +139,7 @@ def measured_usage(entries):
             continue
         for attempt in attempts:
             model = attempt.get("model")
-            if model not in CREDIT_RATES:
+            if model not in PRICES or not model.startswith("gpt-"):
                 continue
             report["native_attempts"] += 1
             usage = attempt.get("usage")
@@ -139,7 +149,9 @@ def measured_usage(entries):
                 continue
             report["priced_attempts"] += 1
             report["routed_credits"] += cost
-            report["all_sol_credits"] += token_credits(SOL, usage)
+            # Historical credit comparison retains the published 5.6 card;
+            # no GPT-6 ChatGPT credit rate is assumed from API USD prices.
+            report["all_sol_credits"] += token_credits("gpt-5.6-sol", usage)
             report["all_astra_credits"] += token_credits(ASTRA, usage)
     for key in ("routed_credits", "all_sol_credits", "all_astra_credits"):
         report[key] = round(report[key], 6)
@@ -172,7 +184,7 @@ def turn_cost(model, mix=None, speed="default"):
         return None
     mix = mix or MIX
     p_in, p_out, p_cached, p_write = PRICES[key]
-    if key in (LUNA, SOL, ASTRA, "gpt-5.6-terra") and speed in ("priority", "fast"):
+    if key in PRICES and key.startswith("gpt-") and speed in ("priority", "fast"):
         p_in, p_out, p_cached, p_write = (p_in * API_FAST_X, p_out * API_FAST_X,
                                         p_cached * API_FAST_X, p_write * API_FAST_X)
     cached = min(mix["cached"], mix["input"])
@@ -261,7 +273,7 @@ def summarize(entries, days, stats, log_path, backtest_path=None):
         model = entry.get("model") or "(none)"
         conf = entry.get("conf")
         served = entry.get("tier")
-        if model in (LUNA, SOL, ASTRA):
+        if model in (LUNA, SOL, ASTRA, "gpt-6-sol", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"):
             natives += 1
         elif SHORT.get(model) == "tandem":
             dry += 1
@@ -270,7 +282,7 @@ def summarize(entries, days, stats, log_path, backtest_path=None):
         row["turns"] += 1
         row["total_ms"].append(entry.get("total_ms"))
         speed = entry.get("speed")
-        if model == LUNA and not speed:
+        if model == "gpt-5.6-luna" and not speed:
             speed = "priority"
             legacy_speed_assumptions += 1
         estimate = turn_cost(model, speed=speed)
@@ -281,7 +293,7 @@ def summarize(entries, days, stats, log_path, backtest_path=None):
         else:
             row["cost_units"] += unit
             real_units += unit
-            if model in (LUNA, SOL, ASTRA):
+            if model in (LUNA, SOL, ASTRA, "gpt-6-sol", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"):
                 native_units += unit
         gates[entry.get("gate") or "(none)"] = gates.get(entry.get("gate") or "(none)", 0) + 1
         tier_key = served if served is not None else "(none)"
@@ -298,7 +310,8 @@ def summarize(entries, days, stats, log_path, backtest_path=None):
         del row["total_ms"]
 
     priced_turns = total - unpriced_turns
-    luna_turns = models.get(LUNA, {}).get("turns", 0)
+    luna_turns = (models.get(LUNA, {}).get("turns", 0)
+                  + models.get("gpt-5.6-luna", {}).get("turns", 0))
     legacy = [e for e in entries if not e.get("policy_version")]
     gated = sum(1 for e in legacy
                 if isinstance(e.get("conf"), (int, float)) and e["conf"] < CONF_GATE)

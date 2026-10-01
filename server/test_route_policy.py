@@ -1,4 +1,4 @@
-"""Contracts for the Sol coordinator and seven locked sub-agent routes."""
+"""Contracts for the Sol coordinator and six locked sub-agent routes."""
 import copy
 import json
 import os
@@ -20,6 +20,12 @@ def answer(name, choice, choices):
 
 
 class MainPolicy(unittest.TestCase):
+    def test_new_policy_uses_available_6_models_without_inventing_terra_6(self):
+        self.assertEqual(SOL, "gpt-6.1-sol")
+        self.assertEqual(LUNA, "gpt-6-luna")
+        self.assertEqual(TERRA, "gpt-5.6-terra")  # Legacy sessions only.
+        self.assertNotIn(TERRA, policy.MODEL_PROFILES)
+
     def test_all_four_main_efforts_keep_sol(self):
         for effort in MAIN_EFFORTS:
             decision = main_decision_from_answers(answer("main_effort", effort, MAIN_EFFORTS))
@@ -35,8 +41,8 @@ class MainPolicy(unittest.TestCase):
 
 
 class SubagentPolicy(unittest.TestCase):
-    def test_exactly_seven_templates_are_accepted(self):
-        self.assertEqual(len(SUBAGENT_ROUTES), 7)
+    def test_exactly_six_templates_are_accepted(self):
+        self.assertEqual(len(SUBAGENT_ROUTES), 6)
         for choice, expected in SUBAGENT_ROUTES.items():
             decision = subagent_decision_from_answers(
                 answer("subagent_route", choice, SUBAGENT_ROUTES))
@@ -44,7 +50,7 @@ class SubagentPolicy(unittest.TestCase):
             self.assertEqual(route(*expected), (*expected, "default", "apply"))
 
     def test_disallowed_templates_are_rejected(self):
-        for pair in ((LUNA, "medium"), (TERRA, "high"),
+        for pair in ((LUNA, "medium"), (TERRA, "medium"), (TERRA, "high"),
                      (ASTRA, "high"), (ASTRA, "xhigh"), (ASTRA, "max")):
             with self.assertRaises(ValueError):
                 route(*pair)

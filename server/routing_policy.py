@@ -8,15 +8,15 @@ import hashlib
 import threading
 import time
 
-LUNA = "gpt-5.6-luna"
-TERRA = "gpt-5.6-terra"
-SOL = "gpt-5.6-sol"
+LUNA = "gpt-6-luna"
+TERRA = "gpt-5.6-terra"  # Legacy locked threads and historical reports only.
+SOL = "gpt-6.1-sol"
 ASTRA = "gpt-6-astra"
-TIERS = (LUNA, TERRA, SOL, ASTRA)
+TIERS = (LUNA, SOL, ASTRA)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MAIN_SUPPORTED_EFFORTS = ("low", "medium", "high", "xhigh")
 SUBAGENT_SUPPORTED_PAIRS = {
-    (LUNA, "high"), (LUNA, "xhigh"), (TERRA, "medium"),
+    (LUNA, "high"), (LUNA, "xhigh"),
     (SOL, "medium"), (SOL, "high"),
     (ASTRA, "low"), (ASTRA, "medium"),
 }
@@ -31,7 +31,6 @@ POLICY_PATH = os.environ.get(
 _POLICY_LOCK = threading.RLock()
 MODEL_PROFILES = {
     LUNA: "Fast bounded reasoning and focused checks.",
-    TERRA: "Repository exploration, reading, and routine implementation.",
     SOL: "Coordinator and autonomous multi-step implementation.",
     ASTRA: "Escalation diagnosis, architecture judgment, and independent review.",
 }
@@ -44,7 +43,7 @@ def validate_policy(data):
         raise ValueError("unknown or missing top-level policy fields")
     main = data.get("main")
     if not isinstance(main, dict) or main.get("model") != SOL:
-        raise ValueError("main.model must remain gpt-5.6-sol")
+        raise ValueError("main.model must remain gpt-6.1-sol")
     if set(main) != {"model", "default_effort", "efforts"}:
         raise ValueError("unknown or missing main policy fields")
     efforts = main.get("efforts")

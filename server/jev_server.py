@@ -7,8 +7,8 @@ and a thinking depth, applies the routing policy, then relays to the Codex
 Router's local caller edge (native session sharing enabled) — with no format
 conversion: Responses in, Responses out, SSE relayed verbatim.
 
-Main tasks are always served by GPT-5.6 Sol. Jev chooses low, medium, high, or
-xhigh once per root turn. A sub-agent is assigned one of seven allowed
+New Main tasks are served by GPT-6.1 Sol. Jev chooses low, medium, high, or
+xhigh once per root turn. A sub-agent is assigned one of six allowed
 model/effort templates on its first request and keeps that route for its task.
 Confidence is diagnostic only. Jev failures keep the previous main effort, or
 fall back to Sol medium for a new task/sub-agent.
@@ -538,6 +538,8 @@ def resolve_route(identity, task, prev_assistant, signals, step, key=None, disab
                 "parent_root_turn_id": None,
             }
 
+        main_model = (saved["model"] if saved and role == "main"
+                      else policy.MAIN_MODEL)
         fallback_effort = (saved["effort"] if saved and role == "main"
                            else policy.MAIN_DEFAULT_EFFORT)
         sub_fallback = policy.SUBAGENT_ROUTES[policy.SUBAGENT_DEFAULT_ROUTE]
@@ -545,7 +547,7 @@ def resolve_route(identity, task, prev_assistant, signals, step, key=None, disab
         usage = None
         elapsed = None
         gate = "disabled" if disabled else "no_key_or_task"
-        model, effort = ((policy.MAIN_MODEL, fallback_effort)
+        model, effort = ((main_model, fallback_effort)
                          if role == "main" else sub_fallback)
 
         if not disabled and key and (task or step.get("digest") or signals.get("has_image")):
@@ -557,13 +559,18 @@ def resolve_route(identity, task, prev_assistant, signals, step, key=None, disab
                 else:
                     result = call_jev_routed(key, base_state, policy.SUBAGENT_QUESTIONS)
                     decision = policy.subagent_decision_from_answers(result.get("answers"))
-                model, effort, _speed, _gate = policy.route(
-                    decision["model"], decision["effort"]
-                )
+                if role == "main":
+                    # A policy upgrade changes new threads, not the upstream
+                    # model already bound to this conversation.
+                    model, effort = main_model, decision["effort"]
+                else:
+                    model, effort, _speed, _gate = policy.route(
+                        decision["model"], decision["effort"]
+                    )
                 gate = decision["gate"]
                 usage = _jev_usage(result)
             except Exception as exc:
-                model, effort = ((policy.MAIN_MODEL, fallback_effort)
+                model, effort = ((main_model, fallback_effort)
                                  if role == "main" else sub_fallback)
                 gate = f"jev_error:{type(exc).__name__}"
             elapsed = int((time.time() - started) * 1000)
@@ -613,8 +620,11 @@ def _debug_shape(payload):
 
 
 ROUTE_GLYPHS = {
-    "gpt-5.6-luna": ("luna", "⚡"),      # cheap tier, adaptive thinking
-    "gpt-5.6-sol": ("sol", "🧠"),        # reasoning workhorse
+    "gpt-6-luna": ("luna", "⚡"),
+    "gpt-6.1-sol": ("sol", "🧠"),
+    "gpt-6-sol": ("sol", "🧠"),  # existing locked threads
+    "gpt-5.6-luna": ("luna", "⚡"),     # existing locked threads
+    "gpt-5.6-sol": ("sol", "🧠"),
     "gpt-6-astra": ("astra", "🚀"),      # frontier
     "gpt-5.6-terra": ("terra", "🌍"),
 }
@@ -680,6 +690,11 @@ def answer_signature(shown, role="Main"):
     return f"**Jev route · {role} · {short.title()} {effort}**\n\n"
 
 
+def final_route_signature(shown):
+    """Repeat the effective Main route where a completed answer stays visible."""
+    return "\n\n" + answer_signature(shown).strip()
+
+
 def delegation_summary(rows):
     """Compact, stable Main-answer footer for this parent root turn."""
     counts = Counter((row.get("model"), row.get("effort")) for row in rows)
@@ -693,9 +708,16 @@ def delegation_summary(rows):
     return "\n\n**Delegation · " + " · ".join(ordered) + "**"
 
 
-def presentation_allowed(path, payload, identity):
+EXACT_REPLY_RX = re.compile(
+    r"^\s*(?:reply (?:with )?exactly|respond (?:with )?exactly|"
+    r"output (?:only|exactly)|只回复|仅回复)", re.IGNORECASE)
+
+
+def presentation_allowed(path, payload, identity, task=""):
     """Keep presentation metadata out of background and structured responses."""
     if identity.get("kind") != "main" or "/compact" in path or payload.get("background") is True:
+        return False
+    if EXACT_REPLY_RX.match(task):
         return False
     text = payload.get("text")
     text_format = text.get("format") if isinstance(text, dict) else None
@@ -721,6 +743,9 @@ SIGNATURE_RX = re.compile(
 DELEGATION_RX = re.compile(
     r"\s*\n\n\*\*Delegation(?: · [A-Za-z0-9._/-]+ "
     r"(?:low|medium|high|xhigh|max)(?: ×\d+)?)+\*\*\s*$")
+FINAL_ROUTE_RX = re.compile(
+    r"\s*\n\n\*\*Jev route · Main · [A-Za-z0-9._/-]+ "
+    r"(?:low|medium|high|xhigh|max|non spécifié)\*\*\s*$")
 
 
 def strip_signatures(payload):
@@ -734,7 +759,8 @@ def strip_signatures(payload):
             continue
         content = item.get("content")
         if isinstance(content, str):
-            cleaned = DELEGATION_RX.sub("", SIGNATURE_RX.sub("", HEADER_RX.sub("", content)))
+            cleaned = FINAL_ROUTE_RX.sub("", DELEGATION_RX.sub(
+                "", SIGNATURE_RX.sub("", HEADER_RX.sub("", content))))
             if cleaned != content:
                 item["content"] = cleaned
                 removed += 1
@@ -745,7 +771,8 @@ def strip_signatures(payload):
             text = block.get("text")
             if not isinstance(text, str) or not text:
                 continue
-            cleaned = DELEGATION_RX.sub("", SIGNATURE_RX.sub("", HEADER_RX.sub("", text)))
+            cleaned = FINAL_ROUTE_RX.sub("", DELEGATION_RX.sub(
+                "", SIGNATURE_RX.sub("", HEADER_RX.sub("", text))))
             if cleaned != text:
                 block["text"] = cleaned
                 removed += 1
@@ -1520,7 +1547,9 @@ class Handler(BaseHTTPRequestHandler):
         signature = None
         signature_once = False
         footer = None
-        allowed = presentation_allowed(path, payload, identity)
+        route_footer = None
+        delegation_footer = None
+        allowed = presentation_allowed(path, payload, identity, task)
         if allowed and display_mode == "per_message":
             signature = answer_signature(shown)
             display_gate = "per_message"
@@ -1542,9 +1571,11 @@ class Handler(BaseHTTPRequestHandler):
             display_gate = "suppressed"
 
         if allowed and display_mode != "off":
-            footer = delegation_summary(_thread_state.delegations_for(
+            route_footer = final_route_signature(shown)
+            delegation_footer = delegation_summary(_thread_state.delegations_for(
                 identity["thread_id"], identity["root_turn_id"]
             ))
+            footer = route_footer + (delegation_footer or "")
 
         # Explicitly override UI effort/Fast preferences before native forwarding.
         apply_effective_route(payload, model, effort)
@@ -1601,7 +1632,8 @@ class Handler(BaseHTTPRequestHandler):
             "display_mode": display_mode,
             "display_gate": display_gate,
             "route_header_emitted": self._signature_emitted,
-            "delegation_summary_emitted": self._footer_emitted,
+            "route_footer_emitted": self._footer_emitted and bool(route_footer),
+            "delegation_summary_emitted": self._footer_emitted and bool(delegation_footer),
             "response_model": self._response_model,
             "jev_ms": jev_ms,
             "total_ms": int((time.time() - t0) * 1000),

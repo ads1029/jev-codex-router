@@ -32,6 +32,10 @@ routing policies.
    | gpt-5.6-sol | $4.00 | $0.40 | $20.00 |
    | gpt-5.6-luna | $0.20 | $0.02 | $1.20 |
 
+   上表与样本结果保留当时的 5.6 历史口径，不会追溯改价。当前路由的
+   `gpt-6.1-sol`、`gpt-6-luna` 分别采用 $2/$0.10/$10 与
+   $0.10/$0.01/$0.50（输入/缓存输入/输出）；Terra 5.6 仅保留在旧任务与历史记录中，不再用于新路由。
+
    Luna is priced with Fast mode (×2) because the default policy always runs it
    at maximum thinking with the fast lane on. DeepSeek V4.1 Flash sessions are
    priced at $0.15/$0.60 (off-peak).
